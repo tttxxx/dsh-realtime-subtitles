@@ -14,7 +14,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { apply, assertStreamFinished, describePipFailure, ensureMacHelpers, hasCtranslateWheels, isExternallyManaged, pythonCandidates, resolveExecutable, venvPythonPath } from '../index.js'
+import { apply, assertStreamFinished, describePipFailure, ensureMacHelpers, hasCtranslateWheels, isExternallyManaged, normalizeEndpointUrl, pythonCandidates, resolveExecutable, venvPythonPath } from '../index.js'
 
 const SKIP = process.platform === 'win32' ? 'the fake engine relies on a shebang' : false
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -903,4 +903,395 @@ test('the macOS helpers are built and reachable', async (t) => {
   }
   assert.match(path.basename(helpers.tap), /^mac-tap/)
   assert.match(path.basename(helpers.overlay), /^mac-overlay/)
+})
+
+// ------------------------------------------------------------ custom endpoint
+
+/**
+ * A stand-in for an OpenAI-compatible server. `reply` gets each request (its
+ * method, URL, headers and parsed body) and the 1-based call number, and
+ * returns what to send: `{ body }`, `{ status, text }`, or a promise for
+ * either. A reply that never settles leaves the request hanging, like an
+ * endpoint that has stopped answering.
+ */
+async function stubEndpoint(reply) {
+  const requests = []
+  const server = http.createServer((request, response) => {
+    let raw = ''
+    request.on('data', (chunk) => {
+      raw += chunk
+    })
+    request.on('end', async () => {
+      const entry = {
+        method: request.method,
+        url: request.url,
+        headers: request.headers,
+        body: raw ? JSON.parse(raw) : null,
+        // The client gave up on a request whose answer was never sent.
+        closed: false,
+      }
+      requests.push(entry)
+      response.on('close', () => {
+        entry.closed = true
+      })
+      try {
+        const answer = await reply(entry, requests.length)
+        response.writeHead(answer.status ?? 200, { 'Content-Type': 'application/json' })
+        response.end(answer.text ?? JSON.stringify(answer.body ?? {}))
+      } catch {
+        response.destroy()
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    requests,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections()
+        server.close(resolve)
+      }),
+  }
+}
+
+const chatAnswer = (content, finishReason = 'stop') => ({
+  body: { choices: [{ message: { role: 'assistant', content }, finish_reason: finishReason }] },
+})
+
+const storedSettings = (harness) => JSON.parse(fs.readFileSync(settingsPathOf(harness), 'utf8'))
+
+test('normalizeEndpointUrl keeps a base address and refuses the rest', () => {
+  const long = (extra) => `https://a.example.com/${'x'.repeat(extra)}`
+  for (const [input, expected] of [
+    ['https://api.example.com/v1', 'https://api.example.com/v1'],
+    ['  https://api.example.com/v1/  ', 'https://api.example.com/v1'],
+    // People paste the full request URL as often as the base URL.
+    ['https://api.example.com/v1/chat/completions', 'https://api.example.com/v1'],
+    ['https://api.example.com/v1/chat/completions/', 'https://api.example.com/v1'],
+    ['http://127.0.0.1:11434/v1', 'http://127.0.0.1:11434/v1'],
+    [long(278), long(278)],
+    [long(279), null],
+    // None of these belongs in a base URL, and all of them would end up in a log line.
+    ['https://user:secret@api.example.com/v1', null],
+    ['https://api.example.com/v1?key=sk-test-123', null],
+    ['https://api.example.com/v1#section', null],
+    ['https://api.example.com/v1\nX-Header: 1', null],
+    ['ftp://api.example.com/v1', null],
+    ['file:///etc/passwd', null],
+    ['api.example.com/v1', null],
+    ['', null],
+    ['   ', null],
+    [undefined, null],
+    [42, null],
+  ]) {
+    assert.equal(normalizeEndpointUrl(input), expected, String(input))
+  }
+})
+
+test('a custom endpoint translates without the Harness model service', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint(() => chatAnswer('端点译文'))
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '必应译文') } })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  const saved = await harness.request('POST', '/llm-endpoint', {
+    baseUrl: `${endpoint.baseUrl}/chat/completions`,
+    model: 'deepseek-chat',
+    apiKey: 'sk-test-123',
+  })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.llmSource, 'custom')
+  assert.deepEqual(saved.body.llmEndpoint, { baseUrl: endpoint.baseUrl, model: 'deepseek-chat', hasKey: true })
+  assert.deepEqual(saved.body.translationChain, ['llm', 'bing', 'google'])
+
+  // The key is on disk with owner-only permissions, and nowhere else.
+  assert.deepEqual(storedSettings(harness), {
+    source: 'custom',
+    endpoint: { baseUrl: endpoint.baseUrl, model: 'deepseek-chat', apiKey: 'sk-test-123' },
+  })
+  assert.equal(fs.statSync(settingsPathOf(harness)).mode & 0o777, 0o600)
+  assert.doesNotMatch(JSON.stringify(await harness.state()), /sk-test-123/)
+  assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
+
+  await harness.request('POST', '/glossary', { text: '猫=猫咪\n' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['端点译文', '端点译文'],
+  )
+
+  // The second final repeats the first, so it is served from the cache.
+  assert.equal(endpoint.requests.length, 1)
+  const [call] = endpoint.requests
+  assert.equal(call.method, 'POST')
+  assert.equal(call.url, '/v1/chat/completions')
+  assert.equal(call.headers.authorization, 'Bearer sk-test-123')
+  assert.equal(call.body.model, 'deepseek-chat')
+  assert.equal(call.body.stream, false)
+  assert.equal(call.body.temperature, 0)
+  assert.equal(call.body.max_tokens, 512)
+  assert.deepEqual(
+    call.body.messages.map((message) => message.role),
+    ['system', 'user'],
+  )
+  assert.match(call.body.messages[0].content, /意译优先/)
+  assert.match(call.body.messages[0].content, /术语对照表：\{"猫":"猫咪"\}/)
+  assert.equal(call.body.messages[1].content, 'Japanese subtitle:\nこんにちは世界')
+  assert.match(
+    harness.pluginLogText(),
+    new RegExp(`translation endpoint set to ${endpoint.baseUrl} model=deepseek-chat \\(key stored\\)`),
+  )
+})
+
+test('a failing custom endpoint falls through to the next engine and never shows the key', { skip: SKIP }, async (t) => {
+  for (const [label, reply, expected] of [
+    [
+      'a rejected key',
+      () => ({ status: 401, text: JSON.stringify({ error: { message: 'invalid api key sk-test-123' } }) }),
+      /HTTP 401 .*invalid api key \*\*\*/,
+    ],
+    ['a cut-off answer', () => chatAnswer('半句', 'length'), /模型结束原因：length/],
+    ['an empty answer', () => chatAnswer('   '), /响应中没有译文/],
+    ['an unreachable address', null, /fetch failed/],
+  ]) {
+    const endpoint = reply ? await stubEndpoint(reply) : null
+    const harness = await createHarness({ services: { translator: stubTranslator(async () => '必应译文') } })
+    const saved = await harness.request('POST', '/llm-endpoint', {
+      baseUrl: endpoint ? endpoint.baseUrl : 'http://127.0.0.1:9/v1',
+      model: 'm',
+      apiKey: 'sk-test-123',
+    })
+    assert.equal(saved.status, 200, label)
+
+    await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+    const state = await translatedState(harness, `${label}: both segments to be translated`)
+    assert.deepEqual(
+      state.segments.map((segment) => segment.translation),
+      ['必应译文', '必应译文'],
+      label,
+    )
+    const log = harness.pluginLogText()
+    assert.match(log, new RegExp(`custom endpoint failed: ${expected.source}`), label)
+    // A server that echoes the key back in its complaint must not leak it.
+    assert.doesNotMatch(log, /sk-test-123/, label)
+    assert.doesNotMatch(JSON.stringify(state), /sk-test-123/, label)
+    await harness.dispose()
+    if (endpoint) await endpoint.close()
+  }
+})
+
+test('POST /llm-endpoint validates what it stores and keeps the key by rule', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint(() => chatAnswer('你好'))
+  const harness = await createHarness({ config: { sourceLanguage: 'ja' } })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  for (const [body, error] of [
+    [{ model: 'm' }, '基础地址无效，应为 http(s)://主机/路径'],
+    [{ baseUrl: 'ftp://example.com/v1', model: 'm' }, '基础地址无效，应为 http(s)://主机/路径'],
+    [{ baseUrl: 'https://user:secret@example.com/v1', model: 'm' }, '基础地址无效，应为 http(s)://主机/路径'],
+    [{ baseUrl: 'https://example.com/v1?key=sk-test-123', model: 'm' }, '基础地址无效，应为 http(s)://主机/路径'],
+    [{ baseUrl: endpoint.baseUrl }, '请填写模型名'],
+    [{ baseUrl: endpoint.baseUrl, model: 'bad\nmodel' }, '请填写模型名'],
+    [{ baseUrl: endpoint.baseUrl, model: 'm', apiKey: 'sk\ntest' }, 'API key 无效'],
+    [{ baseUrl: endpoint.baseUrl, model: 'm', apiKey: `sk-${'x'.repeat(500)}` }, 'API key 无效'],
+  ]) {
+    const response = await harness.request('POST', '/llm-endpoint', body)
+    assert.equal(response.status, 400, JSON.stringify(body))
+    assert.equal(response.body.error, error)
+  }
+  assert.equal(fs.existsSync(settingsPathOf(harness)), false)
+  assert.equal((await harness.state()).llmSource, 'harness')
+  assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
+
+  const save = (body) => harness.request('POST', '/llm-endpoint', { model: 'm', ...body })
+  assert.equal((await save({ baseUrl: endpoint.baseUrl, apiKey: 'sk-one' })).status, 200)
+  assert.equal(storedSettings(harness).endpoint.apiKey, 'sk-one')
+  // The same address keeps the key when the field is left empty.
+  assert.equal((await save({ baseUrl: endpoint.baseUrl })).status, 200)
+  assert.equal(storedSettings(harness).endpoint.apiKey, 'sk-one')
+  // A different address does not inherit it: a key must never go to a host the user did not choose.
+  const other = 'https://other.example.com/v1'
+  assert.equal((await save({ baseUrl: other })).status, 200)
+  assert.deepEqual(storedSettings(harness).endpoint, { baseUrl: other, model: 'm', apiKey: '' })
+  assert.equal((await harness.state()).llmEndpoint.hasKey, false)
+  // A new key replaces the old one, and clearing removes it.
+  assert.equal((await save({ baseUrl: other, apiKey: 'sk-two' })).status, 200)
+  assert.equal(storedSettings(harness).endpoint.apiKey, 'sk-two')
+  assert.equal((await save({ baseUrl: other, clearKey: true })).status, 200)
+  assert.equal(storedSettings(harness).endpoint.apiKey, '')
+  assert.equal((await harness.state()).llmEndpoint.hasKey, false)
+
+  // A tested endpoint that fails is not stored at all.
+  const broken = await stubEndpoint(() => ({ status: 500, text: 'boom sk-test-123' }))
+  const failed = await harness.request('POST', '/llm-endpoint', { baseUrl: broken.baseUrl, model: 'm', apiKey: 'sk-test-123', test: true })
+  assert.equal(failed.status, 400)
+  assert.match(failed.body.error, /^自定义端点测试失败：HTTP 500 boom \*\*\*/)
+  assert.deepEqual(storedSettings(harness).endpoint, { baseUrl: other, model: 'm', apiKey: '' })
+  assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
+  await broken.close()
+
+  // The test sends a short line in the language being listened to.
+  const tested = await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'm', test: true })
+  assert.equal(tested.status, 200)
+  assert.equal(tested.body.llmSource, 'custom')
+  assert.deepEqual(storedSettings(harness).endpoint, { baseUrl: endpoint.baseUrl, model: 'm', apiKey: '' })
+  assert.equal(endpoint.requests.length, 1)
+  assert.equal(endpoint.requests[0].headers.authorization, undefined)
+  assert.equal(endpoint.requests[0].body.messages[1].content, 'Japanese subtitle:\nこんにちは')
+  assert.match(
+    harness.pluginLogText(),
+    new RegExp(`custom endpoint test passed \\(${endpoint.baseUrl} model=m chars=2\\)`),
+  )
+})
+
+test('the model source switches between the Harness pin and the custom endpoint', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const endpoint = await stubEndpoint(() => chatAnswer('端点译文'))
+  const harness = await createHarness({ mode: 'two-lines', services: stubModelService(streamCalls) })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  const early = await harness.request('POST', '/llm-config', { source: 'custom' })
+  assert.equal(early.status, 400)
+  assert.equal(early.body.error, '还没有保存自定义端点')
+
+  const pinned = await harness.request('POST', '/llm-config', { provider: 'fake', model: 'pinned-model' })
+  assert.equal(pinned.status, 200)
+  assert.deepEqual(storedSettings(harness), { provider: 'fake', model: 'pinned-model' })
+
+  await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'custom-model', apiKey: 'sk-test-123' })
+  // Saving an endpoint keeps the pin for when the source goes back.
+  assert.deepEqual(storedSettings(harness), {
+    source: 'custom',
+    provider: 'fake',
+    model: 'pinned-model',
+    endpoint: { baseUrl: endpoint.baseUrl, model: 'custom-model', apiKey: 'sk-test-123' },
+  })
+  let state = await harness.state()
+  assert.equal(state.llmSource, 'custom')
+  assert.equal(state.llmProvider, 'fake')
+  assert.equal(state.llmModel, 'pinned-model')
+
+  const toHarness = await harness.request('POST', '/llm-config', { source: 'harness' })
+  assert.equal(toHarness.status, 200)
+  assert.equal(toHarness.body.llmSource, 'harness')
+  // The endpoint stays stored while a Harness model is in use, so switching back needs no key.
+  assert.equal(toHarness.body.llmEndpoint.hasKey, true)
+
+  const toCustom = await harness.request('POST', '/llm-config', { source: 'custom' })
+  assert.equal(toCustom.status, 200)
+  assert.equal(toCustom.body.llmSource, 'custom')
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['端点译文', '端点译文'],
+  )
+  assert.equal(endpoint.requests.length, 2)
+  assert.equal(streamCalls.length, 0)
+  // The second line reads the first one, exactly as it does through a Harness model.
+  assert.match(
+    endpoint.requests[1].body.messages[1].content,
+    /前文（只作参考，不要翻译）：\n田中さんは来ない( → 端点译文)?\n\nJapanese subtitle:\n彼は忙しいそうだ/,
+  )
+})
+
+test('a stored custom endpoint is read at startup and used', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint(() => chatAnswer('端点译文'))
+  const harness = await createHarness({
+    prepare: (dir) =>
+      writeSettings(
+        dir,
+        `${JSON.stringify({ source: 'custom', endpoint: { baseUrl: endpoint.baseUrl, model: 'saved-model', apiKey: 'sk-test-123' } })}\n`,
+      ),
+    services: { translator: stubTranslator(async () => '必应译文') },
+  })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  const initial = await harness.state()
+  assert.equal(initial.llmSource, 'custom')
+  assert.deepEqual(initial.llmEndpoint, { baseUrl: endpoint.baseUrl, model: 'saved-model', hasKey: true })
+  assert.doesNotMatch(JSON.stringify(initial), /sk-test-123/)
+
+  // There is no model service at all: the endpoint is the only thing that can answer.
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['端点译文', '端点译文'],
+  )
+  assert.equal(endpoint.requests.length, 1)
+  assert.equal(endpoint.requests[0].headers.authorization, 'Bearer sk-test-123')
+  assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
+
+  // An endpoint without a model cannot translate, so it is ignored rather than used.
+  const broken = await createHarness({
+    prepare: (dir) => writeSettings(dir, '{"source":"custom","endpoint":{"baseUrl":"https://api.example.com/v1"}}\n'),
+  })
+  const fallback = await broken.state()
+  assert.equal(fallback.llmSource, 'harness')
+  assert.equal(fallback.llmEndpoint, null)
+  assert.match(broken.pluginLogText(), /ignored custom endpoint in .*llm\.json: it needs a valid baseUrl and model/)
+  await broken.dispose()
+})
+
+test('a pending custom endpoint request is cancelled when the run stops', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint(() => new Promise(() => {}))
+  const harness = await createHarness({ mode: 'two-lines' })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  const saved = await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'stuck' })
+  assert.equal(saved.status, 200)
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await waitFor(() => endpoint.requests.length === 1, 'the endpoint to be called')
+  assert.equal(endpoint.requests[0].closed, false)
+
+  const stopped = await harness.request('POST', '/stop')
+  assert.equal(stopped.status, 200)
+  assert.equal(stopped.body.running, false)
+  await waitFor(() => endpoint.requests[0].closed, 'the endpoint request to be cancelled')
+  // The answer that never came is not treated as a failure.
+  assert.doesNotMatch(harness.pluginLogText(), /custom endpoint failed/)
+})
+
+test('a model that refuses the sampling knobs is retried without them', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint((entry, call) =>
+    call === 1
+      ? { status: 400, text: JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model." } }) }
+      : chatAnswer('推理译文'),
+  )
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '必应译文') } })
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'reasoner' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['推理译文', '推理译文'],
+  )
+  assert.equal(endpoint.requests.length, 2)
+  assert.equal(endpoint.requests[0].body.max_tokens, 512)
+  assert.equal(endpoint.requests[0].body.temperature, 0)
+  assert.deepEqual(Object.keys(endpoint.requests[1].body).sort(), ['messages', 'model', 'stream'])
+  assert.doesNotMatch(harness.pluginLogText(), /custom endpoint failed/)
 })

@@ -84,7 +84,7 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 | --- | --- | --- |
 | `bing` | Harness translator 的匿名接口 | 实测中位延迟约 0.3 秒；逐词直译，不认术语表 |
 | `google` | Harness translator 的匿名接口 | 与 Bing 同级，单次超时上限 4.5 秒 |
-| `llm` | 面板选定的翻译模型（未选时跟随会话默认） | 按中文习惯意译，带术语表和前文；比匿名接口慢 |
+| `llm` | 面板「模型来源」选定的模型（DSH 模型未固定时跟随会话默认，或自定义端点） | 按中文习惯意译，带术语表和前文；比匿名接口慢 |
 
 预设 `auto` 把两件事分开：草稿走 Bing 保住预览速度，终稿先走会话模型（失败再退到 Bing、Google），因为终稿才是留在屏幕上的那一行。`llm-bing`、`bing-llm` 是两档主备组合，草稿和终稿走同一条链。自定义链只能写在配置里，面板会显示为「自定义（配置）」。
 
@@ -92,11 +92,40 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 
 ### 翻译模型
 
-工具栏的「翻译模型」决定 `llm` 引擎用哪个模型：可以保持「跟随会话默认」，也可以从 Harness 已配置的模型里挑一个固定下来。列表按提供方分组，只列出能读文本的模型；某个提供方读不到模型（例如没配密钥）时仍会显示，并注明原因。切换立即生效，下一行就用新模型，识别进行中也可以换；换模型之前译好的句子不会拿来顶替。
+工具栏的「模型来源」决定 `llm` 引擎把翻译交给谁：
 
-选择保存在 `$DSH_HOME/realtime-subtitles/llm.json`（`{"provider":"…","model":"…"}`），只影响本插件，不改会话默认模型；选回「跟随会话默认」就删除这个文件。文件里写的模型如果之后从 Harness 里移除了，插件会在启动时记一条日志，该行字幕自动落到链上后面的引擎。
+- **DSH 模型**：可以保持「跟随会话默认」，也可以从 Harness 已配置的模型里挑一个固定下来。列表按提供方分组，只列出能读文本的模型；某个提供方读不到模型（例如没配密钥）时仍会显示，并注明原因。
+- **自定义端点**：你自己的 OpenAI 兼容接口，见下一节。
 
-三种引擎都会把识别出的文本发给对应的服务（微软、谷歌或模型提供方）；音频始终只在本机处理。
+切换立即生效，下一行就用新模型，识别进行中也可以换；换模型之前译好的句子不会拿来顶替。
+
+### 自定义端点
+
+「模型来源」选「自定义端点」后，工具栏下方出现一张表单，填三样东西：
+
+| 字段 | 说明 |
+| --- | --- |
+| 基础地址 | OpenAI 兼容接口的根地址，形如 `https://api.example.com/v1`；直接粘贴完整的 `…/chat/completions` 也会自动去掉结尾。必须是 `http`/`https`，不能带账号密码、查询串或锚点 |
+| 模型名 | 发给端点的 `model`，如 `deepseek-chat`、`qwen-plus`；本地服务（如 Ollama 的 `http://127.0.0.1:11434/v1`）填它自己的模型名 |
+| API key | 可留空（本地服务通常不需要）。只有填了 key 才会发 `Authorization: Bearer …` |
+
+「测试并保存」先按当前源语言发一句样例（`こんにちは` 或 `Hello`），确认端点能译再存下来并启用；「保存」不测试直接存。端点失败时只是这一行落到链上后面的引擎，字幕不会停下来。
+
+- 请求是一次非流式的 `POST <基础地址>/chat/completions`，带 `temperature: 0`、`max_tokens: 512`；端点返回 400 且报错里提到这两个参数时（推理模型常见），自动去掉它们重发一次。
+- 提示词、术语表和前文与 DSH 模型完全相同。
+- 单行超时：终稿 12 秒，草稿 3.5 秒；识别停止时，未完成的请求会被取消。
+- 密钥只存在本机 `$DSH_HOME/realtime-subtitles/llm.json`（权限 `0600`）里，不进状态、面板和日志；端点在报错里回显密钥时，日志和面板里也会换成 `***`。
+- 同一地址留空 key 会保留已存的 key；换地址时留空不会沿用旧地址的密钥（密钥不会发给没选过的主机）；「清除密钥」可以删掉它。
+
+选择保存在同一个 `$DSH_HOME/realtime-subtitles/llm.json` 里，只影响本插件，不改会话默认模型：
+
+```json
+{ "source": "custom", "provider": "…", "model": "…", "endpoint": { "baseUrl": "…", "model": "…", "apiKey": "…" } }
+```
+
+`provider`/`model` 是 DSH 那一侧的固定选择，切回「DSH 模型」时还在；`source` 为 `custom` 时用端点。全部清空（跟随会话默认且没存过端点）时删除这个文件。文件里写的 DSH 模型如果之后从 Harness 里移除了，插件会在启动时记一条日志，该行字幕自动落到链上后面的引擎。
+
+三种引擎都会把识别出的文本发给对应的服务（微软、谷歌、模型提供方，或你填的端点）；音频始终只在本机处理。
 
 ## 术语表（Glossary）
 
@@ -144,7 +173,7 @@ Hollow Knight=空洞骑士
 
 ## English
 
-A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the model, or a custom order set with `translationEngine`) can be switched from the panel at any time, and the model behind the `llm` engine can be pinned to any text model the Harness offers; without a pin it follows the session default.
+A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the model, or a custom order set with `translationEngine`) can be switched from the panel at any time. The model behind the `llm` engine can be pinned to any text model the Harness offers, or pointed at your own OpenAI-compatible endpoint (base URL, model name and an optional key that is stored only on this machine); without a pin it follows the session default.
 
 Install:
 

@@ -41,6 +41,22 @@ window.__ModuleLoader__.load({
         'llm.unavailable': '模型服务不可用',
         'llm.staleHost': '插件未重启，请重启实时字幕插件',
         'llm.none': '没有可选模型',
+        'field.llmSource': '模型来源',
+        'llmSource.harness': 'DSH 模型',
+        'llmSource.custom': '自定义端点',
+        'endpoint.baseUrl': '基础地址',
+        'endpoint.model': '模型名',
+        'endpoint.key': 'API key',
+        'endpoint.keyStored': '已保存，留空保留',
+        'endpoint.keyOptional': '可留空',
+        'endpoint.testSave': '测试并保存',
+        'endpoint.save': '保存',
+        'endpoint.clearKey': '清除密钥',
+        'endpoint.testing': '正在测试…',
+        'endpoint.saved': '已保存并启用',
+        'endpoint.tested': '测试通过，已保存并启用',
+        'endpoint.keyCleared': '已清除密钥',
+        'endpoint.hint': 'OpenAI 兼容接口，地址形如 https://主机/v1；密钥只存在本机。',
         'overlay.on': '开',
         'overlay.off': '关',
         'source.ja': '日语',
@@ -129,6 +145,22 @@ window.__ModuleLoader__.load({
         'llm.unavailable': 'Model service unavailable',
         'llm.staleHost': 'Plugin not restarted: restart Live Subtitles',
         'llm.none': 'No models available',
+        'field.llmSource': 'Model source',
+        'llmSource.harness': 'DSH model',
+        'llmSource.custom': 'Custom endpoint',
+        'endpoint.baseUrl': 'Base URL',
+        'endpoint.model': 'Model name',
+        'endpoint.key': 'API key',
+        'endpoint.keyStored': 'Stored; leave empty to keep',
+        'endpoint.keyOptional': 'Optional',
+        'endpoint.testSave': 'Test and save',
+        'endpoint.save': 'Save',
+        'endpoint.clearKey': 'Clear key',
+        'endpoint.testing': 'Testing…',
+        'endpoint.saved': 'Saved and in use',
+        'endpoint.tested': 'Test passed, saved and in use',
+        'endpoint.keyCleared': 'Key cleared',
+        'endpoint.hint': 'OpenAI-compatible API, e.g. https://host/v1. The key stays on this machine.',
         'overlay.on': 'On',
         'overlay.off': 'Off',
         'source.ja': 'Japanese',
@@ -209,6 +241,10 @@ window.__ModuleLoader__.load({
 .rts-select:focus-visible,.rts-input:focus-visible,.rts-button:focus-visible,.rts-iconbtn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px;}
 .rts-select:disabled{opacity:.55;cursor:not-allowed;}
 .rts-grow{flex:1;}
+.rts-endpoint{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;padding:16px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-1);margin-bottom:18px;}
+.rts-endpoint .rts-field{flex:1 1 200px;}
+.rts-endpoint .rts-note{flex:1 1 100%;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary);}
+.rts-endpoint .rts-note[data-status=ok]{color:var(--dsw-alias-state-success-primary);}
 .rts-button{height:36px;padding:0 17px;border-radius:8px;border:1px solid transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;transition:background .15s ease,opacity .15s ease;}
 .rts-button.primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-inverted);}
 .rts-button.primary:hover{background:var(--dsw-alias-button-primary-hover);}
@@ -279,7 +315,7 @@ window.__ModuleLoader__.load({
 .rts-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:18px;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary);}
 .rts-footer .dot{width:3px;height:3px;border-radius:50%;background:currentColor;opacity:.5;}
 .rts-devmeta{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px;font-size:10px;color:var(--dsw-alias-label-tertiary);}
-@media (max-width:820px){.rts-page{padding:20px 16px 40px}.rts-content{grid-template-columns:minmax(0,1fr)}.rts-stream{max-height:none}.rts-toolbar{align-items:stretch}.rts-field{flex:1 1 140px}.rts-toolbar .rts-grow{display:none}.rts-toolbar .rts-button{width:100%}}
+@media (max-width:820px){.rts-page{padding:20px 16px 40px}.rts-content{grid-template-columns:minmax(0,1fr)}.rts-stream{max-height:none}.rts-toolbar{align-items:stretch}.rts-field{flex:1 1 140px}.rts-toolbar .rts-grow{display:none}.rts-toolbar .rts-button{width:100%}.rts-endpoint .rts-button{width:100%}}
 `
 
     function fallbackT(key) {
@@ -692,6 +728,14 @@ window.__ModuleLoader__.load({
       const [localError, setLocalError] = useState(null)
       const [llmOptions, setLlmOptions] = useState(null)
       const [llmError, setLlmError] = useState(null)
+      // The endpoint form is typed into, so it is kept apart from the stored
+      // endpoint that arrives with every state frame.
+      const [endpointForm, setEndpointForm] = useState({ baseUrl: '', model: '', apiKey: '' })
+      const [endpointNote, setEndpointNote] = useState(null)
+      const [endpointBusy, setEndpointBusy] = useState(false)
+      // "Custom endpoint" picked before anything is stored: the form comes
+      // first, and the host is told only once it can be saved.
+      const [sourceDraft, setSourceDraft] = useState(null)
 
       useEffect(() => {
         let active = true
@@ -777,6 +821,14 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         loadLlmOptions()
       }, [loadLlmOptions])
+
+      // The stored endpoint fills the form when it arrives and after each save.
+      // The key is never sent back, so that field always starts empty.
+      const storedBaseUrl = state?.llmEndpoint?.baseUrl
+      const storedModel = state?.llmEndpoint?.model
+      useEffect(() => {
+        if (storedBaseUrl && storedModel) setEndpointForm({ baseUrl: storedBaseUrl, model: storedModel, apiKey: '' })
+      }, [storedBaseUrl, storedModel])
 
       const onStart = useCallback(async () => {
         if (busy) return
@@ -864,6 +916,65 @@ window.__ModuleLoader__.load({
         [loadLlmOptions, post],
       )
 
+      const onLlmSourceChange = useCallback(
+        async (event) => {
+          const value = event.target.value
+          setLocalError(null)
+          setEndpointNote(null)
+          if (value === 'custom' && !state?.llmEndpoint) {
+            // Nothing is stored yet, so there is nothing to switch to: the
+            // form has to be filled in and saved first.
+            setSourceDraft('custom')
+            return
+          }
+          setSourceDraft(null)
+          try {
+            await post('/llm-config', { source: value })
+          } catch (error) {
+            setLocalError(error.message)
+          }
+        },
+        [post, state],
+      )
+
+      const onSaveEndpoint = useCallback(
+        async (test) => {
+          if (endpointBusy) return
+          setEndpointBusy(true)
+          setLocalError(null)
+          setEndpointNote(null)
+          try {
+            await post('/llm-endpoint', { baseUrl: endpointForm.baseUrl, model: endpointForm.model, apiKey: endpointForm.apiKey, test })
+            setSourceDraft(null)
+            setEndpointForm((current) => ({ ...current, apiKey: '' }))
+            setEndpointNote(test ? t('endpoint.tested') : t('endpoint.saved'))
+          } catch (error) {
+            setLocalError(error.message)
+          } finally {
+            setEndpointBusy(false)
+          }
+        },
+        [endpointBusy, endpointForm, post, t],
+      )
+
+      const onClearEndpointKey = useCallback(async () => {
+        if (endpointBusy || !state?.llmEndpoint) return
+        setEndpointBusy(true)
+        setLocalError(null)
+        setEndpointNote(null)
+        try {
+          // The stored address and model, not the form: clearing a key must
+          // not also save half-typed edits.
+          await post('/llm-endpoint', { baseUrl: state.llmEndpoint.baseUrl, model: state.llmEndpoint.model, clearKey: true })
+          setEndpointForm((current) => ({ ...current, apiKey: '' }))
+          setEndpointNote(t('endpoint.keyCleared'))
+        } catch (error) {
+          setLocalError(error.message)
+        } finally {
+          setEndpointBusy(false)
+        }
+      }, [endpointBusy, post, state, t])
+
       const phase = state?.phase || (connectionError ? 'error' : 'idle')
       const error = localError || state?.error || (!state && connectionError ? `无法连接到字幕服务（${connectionError}）` : null)
       const canStart = !busy && !state?.running && phase !== 'preparing'
@@ -889,6 +1000,112 @@ window.__ModuleLoader__.load({
       // A pin made before the catalog was read, or one whose provider vanished,
       // still has to show as the current choice.
       const llmUnlisted = llmValue !== '' && !llmGroups.some((group) => group.models.some((model) => model.value === llmValue))
+      const llmSource = sourceDraft ?? state?.llmSource ?? 'harness'
+      const storedEndpoint = state?.llmEndpoint ?? null
+      const secondaryButton = { height: 34, padding: '0 12px', borderColor: 'var(--dsw-alias-border-l2)' }
+
+      // The Harness model list is hidden while a custom endpoint is in use.
+      const harnessModelFields =
+        llmSource === 'harness'
+          ? [
+              h(
+                'label',
+                { key: 'model', className: 'rts-field' },
+                h('span', { className: 'rts-label' }, t('field.llm')),
+                h(
+                  'select',
+                  {
+                    className: 'rts-select',
+                    style: { maxWidth: 280 },
+                    value: llmValue,
+                    title: llmValue ? llmValue.replace('\u0000', ' / ') : defaultLabel,
+                    disabled: busy || !usesLlm || !llmOptions?.available,
+                    onChange: onLlmChange,
+                  },
+                  llmOptions?.available
+                    ? [
+                        h('option', { key: '', value: '' }, defaultLabel),
+                        llmGroups.map((group) =>
+                          h(
+                            'optgroup',
+                            { key: group.key, label: group.label },
+                            group.models.map((model) => h('option', { key: model.value, value: model.value }, model.label)),
+                          ),
+                        ),
+                        llmUnlisted ? h('option', { key: llmValue, value: llmValue }, llmValue.replace('\u0000', ' / ')) : null,
+                        llmGroups.length === 0 && !llmHasModels
+                          ? h('option', { key: '__none__', value: '__none__', disabled: true }, t('llm.none'))
+                          : null,
+                      ]
+                    : h('option', { value: '' }, llmError === 'stale-host' ? t('llm.staleHost') : llmError ? t('llm.unavailable') : '…'),
+                ),
+              ),
+              llmError
+                ? h(
+                    'button',
+                    { key: 'retry', type: 'button', className: 'rts-button', style: secondaryButton, onClick: loadLlmOptions },
+                    t('action.retry'),
+                  )
+                : null,
+            ]
+          : null
+
+      const endpointFields =
+        llmSource === 'custom'
+          ? h(
+              'div',
+              { className: 'rts-endpoint' },
+              h(
+                'label',
+                { className: 'rts-field' },
+                h('span', { className: 'rts-label' }, t('endpoint.baseUrl')),
+                h('input', {
+                  className: 'rts-input',
+                  type: 'text',
+                  spellCheck: false,
+                  placeholder: 'https://api.example.com/v1',
+                  value: endpointForm.baseUrl,
+                  onChange: (event) => setEndpointForm((current) => ({ ...current, baseUrl: event.target.value })),
+                }),
+              ),
+              h(
+                'label',
+                { className: 'rts-field' },
+                h('span', { className: 'rts-label' }, t('endpoint.model')),
+                h('input', {
+                  className: 'rts-input',
+                  type: 'text',
+                  spellCheck: false,
+                  placeholder: 'deepseek-chat',
+                  value: endpointForm.model,
+                  onChange: (event) => setEndpointForm((current) => ({ ...current, model: event.target.value })),
+                }),
+              ),
+              h(
+                'label',
+                { className: 'rts-field' },
+                h('span', { className: 'rts-label' }, t('endpoint.key')),
+                h('input', {
+                  className: 'rts-input',
+                  type: 'password',
+                  autoComplete: 'off',
+                  placeholder: storedEndpoint?.hasKey ? t('endpoint.keyStored') : t('endpoint.keyOptional'),
+                  value: endpointForm.apiKey,
+                  onChange: (event) => setEndpointForm((current) => ({ ...current, apiKey: event.target.value })),
+                }),
+              ),
+              h('button', { type: 'button', className: 'rts-button primary', disabled: endpointBusy, onClick: () => onSaveEndpoint(true) }, t('endpoint.testSave')),
+              h('button', { type: 'button', className: 'rts-button', style: secondaryButton, disabled: endpointBusy, onClick: () => onSaveEndpoint(false) }, t('endpoint.save')),
+              storedEndpoint?.hasKey
+                ? h('button', { type: 'button', className: 'rts-button', style: secondaryButton, disabled: endpointBusy, onClick: onClearEndpointKey }, t('endpoint.clearKey'))
+                : null,
+              h(
+                'span',
+                { className: 'rts-note', 'data-status': endpointNote ? 'ok' : undefined },
+                endpointBusy ? t('endpoint.testing') : endpointNote || t('endpoint.hint'),
+              ),
+            )
+          : null
 
       if (!state && connectionError) {
         return h(
@@ -975,52 +1192,26 @@ window.__ModuleLoader__.load({
             h(
               'label',
               { className: 'rts-field' },
-              h('span', { className: 'rts-label' }, t('field.llm')),
+              h('span', { className: 'rts-label' }, t('field.llmSource')),
               h(
                 'select',
                 {
                   className: 'rts-select',
-                  style: { maxWidth: 280 },
-                  value: llmValue,
-                  title: llmValue ? llmValue.replace('\u0000', ' / ') : defaultLabel,
-                  disabled: busy || !usesLlm || !llmOptions?.available,
-                  onChange: onLlmChange,
+                  value: llmSource,
+                  disabled: busy,
+                  onChange: onLlmSourceChange,
                 },
-                llmOptions?.available
-                  ? [
-                      h('option', { key: '', value: '' }, defaultLabel),
-                      llmGroups.map((group) =>
-                        h(
-                          'optgroup',
-                          { key: group.key, label: group.label },
-                          group.models.map((model) => h('option', { key: model.value, value: model.value }, model.label)),
-                        ),
-                      ),
-                      llmUnlisted ? h('option', { key: llmValue, value: llmValue }, llmValue.replace('\u0000', ' / ')) : null,
-                      llmGroups.length === 0 && !llmHasModels
-                        ? h('option', { key: '__none__', value: '__none__', disabled: true }, t('llm.none'))
-                        : null,
-                    ]
-                  : h('option', { value: '' }, llmError === 'stale-host' ? t('llm.staleHost') : llmError ? t('llm.unavailable') : '…'),
+                h('option', { value: 'harness' }, t('llmSource.harness')),
+                h('option', { value: 'custom' }, t('llmSource.custom')),
               ),
             ),
-            llmError
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'rts-button',
-                    style: { height: 34, padding: '0 12px', borderColor: 'var(--dsw-alias-border-l2)' },
-                    onClick: loadLlmOptions,
-                  },
-                  t('action.retry'),
-                )
-              : null,
+            harnessModelFields,
             h('span', { className: 'rts-grow' }),
             isListening
               ? h('button', { type: 'button', className: 'rts-button danger', onClick: onStop, disabled: busy }, t('action.stop'))
               : h('button', { type: 'button', className: 'rts-button primary', onClick: onStart, disabled: !canStart }, isPreparing ? t('status.preparing') : t('action.start')),
           ),
+          endpointFields,
           error
             ? h(
                 'div',

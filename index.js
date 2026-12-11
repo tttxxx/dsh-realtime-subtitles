@@ -60,8 +60,50 @@ const MAX_GLOSSARY_BYTES = 64 * 1024
 // A provider or model id travels through the settings file and the panel, so it
 // must be a short plain string: no control characters that could break a line.
 const MAX_LLM_ID_LENGTH = 200
+const MAX_ENDPOINT_URL_LENGTH = 300
+const MAX_ENDPOINT_KEY_LENGTH = 500
+const hasControlCharacter = (value) => /[\u0000-\u001f\u007f]/.test(value)
 const isLlmId = (value) =>
-  typeof value === 'string' && value.length > 0 && value.length <= MAX_LLM_ID_LENGTH && !/[\u0000-\u001f\u007f]/.test(value)
+  typeof value === 'string' && value.length > 0 && value.length <= MAX_LLM_ID_LENGTH && !hasControlCharacter(value)
+
+/**
+ * The base URL of an OpenAI-compatible endpoint, or null when it cannot be used.
+ *
+ * People paste the full request URL as often as the base URL, so a trailing
+ * `/chat/completions` is accepted and trimmed. Credentials, a query and a
+ * fragment are refused: none of them belongs in a base URL, and all of them
+ * would end up in a log line.
+ */
+export function normalizeEndpointUrl(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
+  if (!text || text.length > MAX_ENDPOINT_URL_LENGTH || hasControlCharacter(text)) return null
+  let url
+  try {
+    url = new URL(text)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (!url.hostname || url.username || url.password || url.search || url.hash) return null
+  return text
+}
+
+/**
+ * A stored custom endpoint, or null when it cannot be used.
+ *
+ * A missing key is fine (a local server needs none). A key that could break a
+ * header is dropped rather than failing the whole endpoint, so the address and
+ * the model still work.
+ */
+function parseEndpoint(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const baseUrl = normalizeEndpointUrl(raw.baseUrl)
+  const model = isLlmId(raw.model) ? raw.model : null
+  if (!baseUrl || !model) return null
+  const key = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : ''
+  return { baseUrl, model, apiKey: key.length <= MAX_ENDPOINT_KEY_LENGTH && !hasControlCharacter(key) ? key : '' }
+}
 const PYTHON_MISSING =
   '未找到可用的 Python（需要 Python 3.10+）。请安装 Python，或在插件配置中设置 pythonPath，或设置环境变量 DSH_REALTIME_PYTHON。'
 const PYTHON_PROBE =
@@ -441,12 +483,13 @@ export function apply(ctx, config = {}) {
   const glossaryPath = config.glossaryPath || path.join(dataDir, 'glossary.txt')
   let glossary = { text: '', terms: [], errors: [] }
 
-  // The translation model can be pinned apart from the session default. The
-  // panel's choice lives next to the term table, so it survives a restart
-  // without restarting the plugin and without touching the profile.
+  // The translation model can be pinned apart from the session default, and it
+  // can also be a custom OpenAI-compatible endpoint that has nothing to do with
+  // the Harness. The panel's choice lives next to the term table, so it survives
+  // a restart without restarting the plugin and without touching the profile.
   const llmSettingsPath = path.join(dataDir, 'llm.json')
 
-  /** The pinned model, or null when the file holds no usable choice. */
+  /** The stored choices, or null when the file is absent or unreadable. */
   function readLlmSettings() {
     let text = ''
     try {
@@ -454,32 +497,58 @@ export function apply(ctx, config = {}) {
     } catch {
       return null
     }
+    let parsed
     try {
-      const parsed = JSON.parse(text)
-      if (isLlmId(parsed?.provider) && isLlmId(parsed?.model)) {
-        return { provider: parsed.provider, model: parsed.model }
-      }
-      log(`ignored llm settings in ${llmSettingsPath}: expected {"provider":"…","model":"…"}`)
+      parsed = JSON.parse(text)
     } catch {
       log(`ignored llm settings in ${llmSettingsPath}: not valid JSON`)
+      return null
     }
-    return null
+    if (!parsed || typeof parsed !== 'object') {
+      log(`ignored llm settings in ${llmSettingsPath}: expected a JSON object`)
+      return null
+    }
+    const pin = isLlmId(parsed.provider) && isLlmId(parsed.model) ? { provider: parsed.provider, model: parsed.model } : null
+    const endpoint = parseEndpoint(parsed.endpoint)
+    // A custom endpoint is only in use when it is complete; a Harness pin that
+    // was stored beside it stays available for switching back.
+    const source = parsed.source === 'custom' && endpoint ? 'custom' : 'harness'
+    if (parsed.source === 'custom' && !endpoint) {
+      log(`ignored custom endpoint in ${llmSettingsPath}: it needs a valid baseUrl and model`)
+    } else if (!pin && !endpoint) {
+      log(`ignored llm settings in ${llmSettingsPath}: expected {"provider":"…","model":"…"} or {"source":"custom","endpoint":{"baseUrl":"…","model":"…"}}`)
+    }
+    return { source, pin, endpoint }
   }
 
-  /** Store the pinned model, or remove the file when nothing is pinned. */
-  function writeLlmSettings(selection) {
-    mkdirSync(dataDir, { recursive: true })
-    if (!selection) {
+  /**
+   * Store the choices, or remove the file when there is nothing to remember.
+   *
+   * The file can hold a key, so it is created for the owner's eyes only. It is
+   * written beside the old one and renamed over it: a half-written file would
+   * be read as "no choice" on the next start.
+   */
+  function writeLlmSettings({ source, pin, endpoint }) {
+    const stored = {}
+    if (source === 'custom') stored.source = 'custom'
+    if (pin) Object.assign(stored, { provider: pin.provider, model: pin.model })
+    if (endpoint) stored.endpoint = { baseUrl: endpoint.baseUrl, model: endpoint.model, apiKey: endpoint.apiKey }
+    if (Object.keys(stored).length === 0) {
       if (existsSync(llmSettingsPath)) unlinkSync(llmSettingsPath)
       return
     }
-    // A half-written file would be read as "no choice" on the next start.
+    mkdirSync(dataDir, { recursive: true })
     const temporary = `${llmSettingsPath}.tmp`
-    writeFileSync(temporary, `${JSON.stringify(selection, null, 2)}\n`, 'utf8')
+    writeFileSync(temporary, `${JSON.stringify(stored, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(temporary, llmSettingsPath)
   }
 
   const initialLlm = readLlmSettings()
+  // The key lives here and nowhere else: never in `state`, an SSE frame, a log
+  // line or an HTTP response.
+  let endpoint = initialLlm?.endpoint ?? null
+  /** The redacted shape of an endpoint, which is all the panel ever sees. */
+  const publicEndpoint = (value) => (value ? { baseUrl: value.baseUrl, model: value.model, hasKey: Boolean(value.apiKey) } : null)
 
   // A stale config (for example the removed `auto`) must not fail the plugin,
   // but it must not pass silently either.
@@ -502,9 +571,12 @@ export function apply(ctx, config = {}) {
     translationEngine: initialEngine.id,
     translationChain: initialEngine.chain,
     draftTranslationChain: initialEngine.draftChain,
-    // Empty strings mean "follow the session default".
-    llmProvider: initialLlm?.provider ?? '',
-    llmModel: initialLlm?.model ?? '',
+    // `custom` sends every line to the user's own endpoint; `harness` uses the
+    // pinned model or, with empty strings, follows the session default.
+    llmSource: initialLlm?.source ?? 'harness',
+    llmProvider: initialLlm?.pin?.provider ?? '',
+    llmModel: initialLlm?.pin?.model ?? '',
+    llmEndpoint: publicEndpoint(endpoint),
     overlayVisible: config.overlay !== false,
     fontSize: clampNumber(config.fontSize, 18, 52, 30),
     position: config.position === 'top' ? 'top' : 'bottom',
@@ -530,6 +602,7 @@ export function apply(ctx, config = {}) {
       translationChain: state.translationChain.slice(),
       draftTranslationChain: state.draftTranslationChain.slice(),
       segments: state.segments.slice(),
+      llmEndpoint: publicEndpoint(endpoint),
       preparation: state.preparation ? { ...state.preparation } : null,
       pending: state.pending ? { ...state.pending } : null,
     }
@@ -700,10 +773,19 @@ export function apply(ctx, config = {}) {
     }
     if (request.method === 'POST' && sub === '/llm-config') {
       const body = await readJson(request)
-      // The panel offers "follow the session default" and the catalog models.
-      const follow = body.follow === true
-      let selection = null
-      if (!follow) {
+      const current = currentLlmSettings()
+      // The panel offers the two sources, "follow the session default" and the
+      // catalog models.
+      if (body.source === 'custom') {
+        if (!current.endpoint) throw new HttpError(400, '还没有保存自定义端点')
+        applyLlmSettings({ ...current, source: 'custom' })
+        log(`translation model uses the custom endpoint ${current.endpoint.baseUrl} (${current.endpoint.model})`)
+        return json(response, 200, snapshot())
+      }
+      let pin = current.pin
+      if (body.follow === true) {
+        pin = null
+      } else if (body.source !== 'harness') {
         const llm = ctx.get('llm')
         if (!llm || typeof llm.listProviders !== 'function') throw new HttpError(503, '模型服务不可用')
         if (!isLlmId(body.provider) || !isLlmId(body.model)) throw new HttpError(400, '请选择模型')
@@ -717,19 +799,45 @@ export function apply(ctx, config = {}) {
         // A model outside the catalog fails at call time, so it is refused here.
         const models = await llm.listModels(body.provider)
         if (!(models ?? []).some((model) => model.id === body.model)) throw new HttpError(400, '不支持的模型')
-        selection = { provider: body.provider, model: body.model }
+        pin = { provider: body.provider, model: body.model }
       }
-      // Saved first: a choice that cannot be stored must not change this run.
-      try {
-        writeLlmSettings(selection)
-      } catch (error) {
-        throw new HttpError(500, `保存模型设置失败：${error instanceof Error ? error.message : String(error)}`)
-      }
-      state.llmProvider = selection?.provider ?? ''
-      state.llmModel = selection?.model ?? ''
+      // The custom endpoint stays stored while a Harness model is in use, so
+      // switching back does not mean typing the key again.
+      applyLlmSettings({ source: 'harness', pin, endpoint: current.endpoint })
       // Switching mid-run is fine: every line reads the current selection.
-      scheduleState()
-      log(selection ? `translation model set to ${selection.provider}/${selection.model}` : 'translation model follows the session default')
+      log(pin ? `translation model set to ${pin.provider}/${pin.model}` : 'translation model follows the session default')
+      return json(response, 200, snapshot())
+    }
+    if (request.method === 'POST' && sub === '/llm-endpoint') {
+      const body = await readJson(request)
+      const baseUrl = normalizeEndpointUrl(body.baseUrl)
+      if (!baseUrl) throw new HttpError(400, '基础地址无效，应为 http(s)://主机/路径')
+      const model = typeof body.model === 'string' ? body.model.trim() : ''
+      if (!isLlmId(model)) throw new HttpError(400, '请填写模型名')
+      const current = currentLlmSettings()
+      // A blank key keeps the stored one, but only for the address it was typed
+      // for: a key must never be sent to a host the user did not choose.
+      let apiKey = current.endpoint?.baseUrl === baseUrl ? current.endpoint.apiKey : ''
+      if (body.clearKey === true) {
+        apiKey = ''
+      } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+        apiKey = body.apiKey.trim()
+        if (apiKey.length > MAX_ENDPOINT_KEY_LENGTH || hasControlCharacter(apiKey)) throw new HttpError(400, 'API key 无效')
+      }
+      const candidate = { baseUrl, model, apiKey }
+      if (body.test === true) {
+        // A line in the language being listened to: a host that answers this
+        // can answer the real ones.
+        const sample = state.sourceLanguage === 'en' ? 'Hello' : 'こんにちは'
+        try {
+          const translated = await requestEndpoint(translationPrompt(sample, state.sourceLanguage, []), candidate, lifetime.signal, 10_000)
+          log(`custom endpoint test passed (${baseUrl} model=${model} chars=${translated.length})`)
+        } catch (error) {
+          throw new HttpError(400, `自定义端点测试失败：${safeMessage(error, candidate.apiKey)}`)
+        }
+      }
+      applyLlmSettings({ source: 'custom', pin: current.pin, endpoint: candidate })
+      log(`translation endpoint set to ${baseUrl} model=${model} (key ${apiKey ? 'stored' : 'none'})`)
       return json(response, 200, snapshot())
     }
     if (request.method === 'POST' && sub === '/stop') {
@@ -1310,10 +1418,14 @@ export function apply(ctx, config = {}) {
     // `auto` gives drafts and finals different chains; other presets share one.
     const chain = options.draft ? state.draftTranslationChain : state.translationChain
     const timeout = options.timeout ?? 12_000
-    const selection = chain.includes('llm') ? currentModelSelection() : null
+    const usesLlm = chain.includes('llm')
+    // A custom endpoint is not a Harness model, so it is named by its own
+    // address and model; nothing about the key goes into the cache key.
+    const custom = usesLlm && state.llmSource === 'custom' ? endpoint : null
+    const selection = usesLlm && !custom ? currentModelSelection() : null
     // The key carries the chain and the model, so a line another engine
     // produced is never served after a switch.
-    const model = selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
+    const model = custom ? `custom/${custom.model}@${custom.baseUrl}` : selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
     const key = `${chain.join('>')}\u0000${model}\u0000${sourceLanguage}\u0000${text}`
     // The cache keeps the untouched translation; the term table is applied by
     // whoever shows the line, so editing the glossary needs no cache flush.
@@ -1368,6 +1480,31 @@ export function apply(ctx, config = {}) {
     return state.llmProvider && state.llmModel ? { provider: state.llmProvider, model: state.llmModel } : null
   }
 
+  /** The choices as they are now: which source is in use, the pin, the endpoint. */
+  function currentLlmSettings() {
+    return {
+      source: state.llmSource === 'custom' && endpoint ? 'custom' : 'harness',
+      pin: pinnedModelSelection(),
+      endpoint,
+    }
+  }
+
+  /** Store the choices first: one that cannot be stored must not change this run. */
+  function applyLlmSettings(next) {
+    try {
+      writeLlmSettings(next)
+    } catch (error) {
+      throw new HttpError(500, `保存模型设置失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    endpoint = next.endpoint ?? null
+    state.llmSource = next.source === 'custom' && endpoint ? 'custom' : 'harness'
+    state.llmProvider = next.pin?.provider ?? ''
+    state.llmModel = next.pin?.model ?? ''
+    state.llmEndpoint = publicEndpoint(endpoint)
+    // Switching mid-run is fine: every line reads the current selection.
+    scheduleState()
+  }
+
   /**
    * Every text model the Harness offers, grouped by provider.
    *
@@ -1409,7 +1546,10 @@ export function apply(ctx, config = {}) {
 
   /** One engine's attempt at a line; an empty string means "ask the next one". */
   async function runTranslationEngine(engine, { text, sourceLanguage, timeout, selection, context, signal }) {
-    if (engine === 'llm') return llmTranslate(text, sourceLanguage, selection, signal, context)
+    if (engine === 'llm') {
+      if (state.llmSource === 'custom') return endpointTranslate(text, sourceLanguage, timeout, signal, context)
+      return llmTranslate(text, sourceLanguage, selection, signal, context)
+    }
     const translator = ctx.get('translator')
     if (!translator) {
       // Say it once: a missing service would otherwise log on every line.
@@ -1435,11 +1575,12 @@ export function apply(ctx, config = {}) {
     translationCache.set(key, value)
   }
 
-  async function llmTranslate(text, sourceLanguage, selection, signal = lifetime.signal, context = []) {
-    const llm = ctx.get('llm')
-    if (!llm || !selection?.provider || !selection?.model) return ''
-    // A line alone loses who is being talked about and how formal the speaker
-    // is; the lines before it carry that, so they go in as reference only.
+  /**
+   * The user message for one line. A line alone loses who is being talked
+   * about and how formal the speaker is; the lines before it carry that, so
+   * they go in as reference only.
+   */
+  function translationPrompt(text, sourceLanguage, context = []) {
     const parts = []
     if (context.length > 0) {
       parts.push('前文（只作参考，不要翻译）：')
@@ -1449,6 +1590,85 @@ export function apply(ctx, config = {}) {
       parts.push('')
     }
     parts.push(`${sourceLanguage === 'en' ? 'English' : 'Japanese'} subtitle:\n${text}`)
+    return parts.join('\n')
+  }
+
+  /**
+   * An error message that is safe to log and to show: the endpoint key never
+   * appears in it (an error body can echo the request), and a long body is cut
+   * short.
+   */
+  function safeMessage(error, secret = '') {
+    const reason = error instanceof Error ? error.message : String(error)
+    // `fetch` reports "fetch failed" and keeps the real reason on the cause.
+    const cause = error instanceof Error && error.cause ? (error.cause instanceof Error ? error.cause.message : String(error.cause)) : ''
+    let text = [reason, cause && cause !== reason ? cause : ''].filter(Boolean).join(': ').replace(/\s+/g, ' ').trim()
+    if (secret) text = text.split(secret).join('***')
+    return text.slice(0, 300)
+  }
+
+  /**
+   * One line through the user's own OpenAI-compatible endpoint.
+   *
+   * The exchange is a single request with `stream: false`, which every server
+   * that speaks the format implements. A failure throws; the caller then asks
+   * the next engine in the chain, exactly as it does for bing and google.
+   */
+  async function requestEndpoint(userText, target, signal, timeout = 12_000) {
+    const messages = [
+      { role: 'system', content: buildTranslationSystemPrompt(TRANSLATION_SYSTEM_PROMPT, glossary.terms) },
+      { role: 'user', content: userText },
+    ]
+    const headers = { 'Content-Type': 'application/json' }
+    if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`
+    const send = (knobs) =>
+      fetch(`${target.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: target.model, stream: false, ...knobs, messages }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      })
+    try {
+      let response = await send({ temperature: 0, max_tokens: 512 })
+      if (response.status === 400) {
+        const complaint = await response.text()
+        // Reasoning models refuse both knobs by name; one retry without them
+        // is enough, and anything else is a real complaint about the request.
+        if (!/max_tokens|temperature/.test(complaint)) throw new Error(`HTTP 400 ${complaint.slice(0, 300)}`)
+        response = await send({})
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status} ${(await response.text()).slice(0, 300)}`)
+      const payload = await response.json()
+      const choice = payload?.choices?.[0]
+      const content = Array.isArray(choice?.message?.content)
+        ? choice.message.content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+        : choice?.message?.content
+      if (typeof content !== 'string' || !content.trim()) throw new Error('响应中没有译文')
+      // A cut-off or filtered answer is not a subtitle: any finish reason
+      // other than "stop" means the text cannot be trusted to be complete.
+      if (choice.finish_reason && choice.finish_reason !== 'stop') throw new Error(`模型结束原因：${choice.finish_reason}`)
+      return content.trim()
+    } catch (error) {
+      // Rethrown so that no caller can log the raw text of an error that may
+      // quote the request.
+      throw new Error(safeMessage(error, target.apiKey))
+    }
+  }
+
+  /** A line through the custom endpoint; an empty string means "ask the next one". */
+  async function endpointTranslate(text, sourceLanguage, timeout, signal = lifetime.signal, context = []) {
+    if (!endpoint) return ''
+    try {
+      return await requestEndpoint(translationPrompt(text, sourceLanguage, context), endpoint, signal, timeout)
+    } catch (error) {
+      if (!lifetime.signal.aborted) log(`custom endpoint failed: ${safeMessage(error, endpoint.apiKey)}`)
+      return ''
+    }
+  }
+
+  async function llmTranslate(text, sourceLanguage, selection, signal = lifetime.signal, context = []) {
+    const llm = ctx.get('llm')
+    if (!llm || !selection?.provider || !selection?.model) return ''
     try {
       let output = ''
       const stream = llm.stream({
@@ -1464,7 +1684,7 @@ export function apply(ctx, config = {}) {
             content: [
               {
                 type: 'text',
-                text: parts.join('\n'),
+                text: translationPrompt(text, sourceLanguage, context),
               },
             ],
           },
@@ -1649,13 +1869,16 @@ export function apply(ctx, config = {}) {
   }, 'realtime-subtitles: shutdown')
 
   // A pinned model can disappear (provider removed, credential gone). Say so
-  // once at startup instead of failing every line in silence.
-  if (initialLlm) {
+  // once at startup instead of failing every line in silence. A custom
+  // endpoint is not checked here: it is reached only when the user asks for it
+  // to be tested, so starting the plugin never calls a host on its own.
+  const initialPin = initialLlm?.pin
+  if (initialPin) {
     listLlmOptions()
       .then((options) => {
-        const provider = options.providers.find((entry) => entry.id === initialLlm.provider)
-        if (!provider || !provider.models.some((model) => model.id === initialLlm.model)) {
-          log(`pinned translation model ${initialLlm.provider}/${initialLlm.model} is not offered; lines fall back to the next engine`)
+        const provider = options.providers.find((entry) => entry.id === initialPin.provider)
+        if (!provider || !provider.models.some((model) => model.id === initialPin.model)) {
+          log(`pinned translation model ${initialPin.provider}/${initialPin.model} is not offered; lines fall back to the next engine`)
         }
       })
       .catch(() => {})
