@@ -1,19 +1,91 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test of the macOS capture + overlay path."""
+"""End-to-end smoke test of the capture + overlay path (macOS and Windows)."""
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = os.path.join(HERE, "..", "engine", "engine.py")
-BUILD = os.path.join(HERE, "..", "engine", ".build")
-PYTHON = os.path.expanduser("~/.dsh/realtime-subtitles/venv/bin/python")
-MODELS = os.path.expanduser("~/.dsh/realtime-subtitles/faster-whisper")
+HERE = Path(__file__).resolve().parent
+ENGINE = HERE.parent / "engine" / "engine.py"
+BUILD = HERE.parent / "engine" / ".build"
+
+WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
+
+# The plugin keeps its own interpreter and models under $DSH_HOME; the same
+# override the Host plugin honours points this script at another interpreter.
+DSH_HOME = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
+DATA = DSH_HOME / "realtime-subtitles"
+MODELS = DATA / "faster-whisper"
+
+SENTENCE = "The quick brown fox jumps over the lazy dog."
 
 events = []
+
+
+def venv_python():
+    """The interpreter the plugin prepared: Scripts\\python.exe on Windows, bin/python elsewhere."""
+    return DATA / "venv" / ("Scripts" if WINDOWS else "bin") / ("python.exe" if WINDOWS else "python")
+
+
+def python_executable():
+    return os.environ.get("DSH_REALTIME_PYTHON") or str(venv_python())
+
+
+def engine_args():
+    args = [
+        python_executable(),
+        "-u",
+        str(ENGINE),
+        "--lang",
+        "en",
+        "--asr-model-dir",
+        str(MODELS / "base"),
+        "--asr-draft-model-dir",
+        str(MODELS / "tiny"),
+    ]
+    # macOS only: the CoreAudio tap captures the system output and the native
+    # helper renders the click-through window. Windows captures through WASAPI
+    # loopback and the engine draws its own Tk overlay.
+    if MACOS:
+        args += ["--tap-binary", str(BUILD / "mac-tap"), "--overlay-binary", str(BUILD / "mac-overlay")]
+    return args
+
+
+def speak_command():
+    """A command that plays a sentence through the default output device."""
+    if MACOS:
+        return ["say", "-v", "Samantha", SENTENCE]
+    if WINDOWS:
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('%s')" % SENTENCE
+        )
+        return ["powershell", "-NoProfile", "-Command", script]
+    return None
+
+
+def speak():
+    command = speak_command()
+    if command:
+        subprocess.Popen(command)
+
+
+def screenshot():
+    if MACOS:
+        subprocess.run(["screencapture", "-x", "/tmp/overlay_shot.png"], check=False)
+    else:
+        print("no screenshot helper on this platform", flush=True)
+
+
+def missing_paths():
+    required = [Path(python_executable()), ENGINE, MODELS / "base", MODELS / "tiny"]
+    if MACOS:
+        required += [BUILD / "mac-tap", BUILD / "mac-overlay"]
+    return [str(path) for path in required if not path.exists()]
 
 
 def reader(stream):
@@ -38,29 +110,26 @@ def wait_for(kind, timeout):
 
 
 def main():
-    args = [
-        PYTHON,
-        "-u",
-        ENGINE,
-        "--lang",
-        "en",
-        "--tap-binary",
-        os.path.join(BUILD, "mac-tap"),
-        "--overlay-binary",
-        os.path.join(BUILD, "mac-overlay"),
-        "--asr-model-dir",
-        os.path.join(MODELS, "base"),
-        "--asr-draft-model-dir",
-        os.path.join(MODELS, "tiny"),
-    ]
+    if not (MACOS or WINDOWS):
+        print("This smoke test needs macOS or Windows.", flush=True)
+        return 1
+    missing = missing_paths()
+    if missing:
+        print("MISSING:", *missing, sep="\n  ", flush=True)
+        print("Start the plugin once so it prepares the interpreter, the models and the helpers.", flush=True)
+        return 1
+
     child = subprocess.Popen(
-        args,
+        engine_args(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         bufsize=1,
+        # The engine answers in JSON on stdout; keep that UTF-8 on a console
+        # whose default code page is not.
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
     )
     threading.Thread(target=reader, args=(child.stdout,), daemon=True).start()
     threading.Thread(target=reader, args=(child.stderr,), daemon=True).start()
@@ -79,10 +148,10 @@ def main():
     child.stdin.flush()
     time.sleep(2.0)
     print("OVERLAY SHOWN, screenshotting", flush=True)
-    subprocess.run(["screencapture", "-x", "/tmp/overlay_shot.png"], check=False)
+    screenshot()
 
     # Now let the recogniser hear something.
-    subprocess.Popen(["say", "-v", "Samantha", "The quick brown fox jumps over the lazy dog."])
+    speak()
     deadline = time.time() + 60
     found = None
     while time.time() < deadline:
