@@ -32,13 +32,19 @@ import traceback
 import urllib.request
 import wave
 from collections import deque
-from typing import Any
+from typing import Any, Callable
 
 # The term table lives next to this file so the engine can read it without
 # any install step.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from glossary import Glossary  # noqa: E402  (needs the path above)
+
+try:
+    from recorder import SessionRecorder  # noqa: E402  (needs the path above)
+except Exception as exc:  # pragma: no cover - reported through JSON
+    SessionRecorder = None
+    _RECORDER_ERROR = exc
 
 try:
     import numpy as np
@@ -293,10 +299,17 @@ class AsrWorker:
     base model (about 0.4 s), keeping the displayed draft close to live speech.
     """
 
-    def __init__(self, asr: LocalAsr, draft: LocalAsr | None, language: str) -> None:
+    def __init__(
+        self,
+        asr: LocalAsr,
+        draft: LocalAsr | None,
+        language: str,
+        on_final: Callable[[dict[str, Any], str], None] | None = None,
+    ) -> None:
         self.asr = asr
         self.draft = draft
         self.language = language
+        self.on_final = on_final
         self.items: list[dict[str, Any]] = []
         self.condition = threading.Condition()
         self.stop_requested = False
@@ -351,6 +364,8 @@ class AsrWorker:
                 "durationMs": chunk.get("durationMs", 0),
                 "asrMs": int((time.time() - started) * 1000),
             })
+            if chunk.get("final") and self.on_final is not None:
+                self.on_final(chunk, text)
 
 
 class Segmenter:
@@ -361,6 +376,7 @@ class Segmenter:
         self.vad = webrtcvad.Vad(vad_aggressiveness) if webrtcvad is not None else None
         self.energy_threshold = 0.0075
         self.pre: deque[Any] = deque(maxlen=PREROLL_FRAMES)
+        self.pre_starts: deque[int] = deque(maxlen=PREROLL_FRAMES)
         self.reset()
 
     def reset(self) -> None:
@@ -368,6 +384,9 @@ class Segmenter:
         self.speech_run = 0
         self.silence_run = 0
         self.seg_frames: list[Any] = []
+        self.seg_starts: list[int] = []
+        self.seg_ends: list[int] = []
+        self.cursor = 0
         self.last_partial_at = 0
         self.segment_id = 0
         self.started_at = 0.0
@@ -384,7 +403,7 @@ class Segmenter:
         mono = frame[:, 0] if frame.ndim > 1 else frame
         return float(np.sqrt(np.mean(np.square(mono, dtype=np.float64)))) >= self.energy_threshold
 
-    def _final_payload(self, frames: list[Any]) -> dict[str, Any]:
+    def _final_payload(self, frames: list[Any], start: int = 0, end: int = 0) -> dict[str, Any]:
         wav = pcm_to_wav(frames)
         return {
             "type": "chunk",
@@ -394,9 +413,12 @@ class Segmenter:
             "startedAt": now_ms(),
             "audio": base64.b64encode(wav).decode("ascii"),
             "durationMs": int(len(frames) * 30),
+            # Where the audio sits in the capture stream, in seconds from its first block.
+            "audioStartS": round(start / SAMPLE_RATE, 3),
+            "audioEndS": round(end / SAMPLE_RATE, 3),
         }
 
-    def _partial_payload(self, frames: list[Any]) -> dict[str, Any]:
+    def _partial_payload(self, frames: list[Any], start: int = 0, end: int = 0) -> dict[str, Any]:
         wav = pcm_to_wav(frames)
         return {
             "type": "chunk",
@@ -406,17 +428,27 @@ class Segmenter:
             "startedAt": now_ms(),
             "audio": base64.b64encode(wav).decode("ascii"),
             "durationMs": int(len(frames) * 30),
+            "audioStartS": round(start / SAMPLE_RATE, 3),
+            "audioEndS": round(end / SAMPLE_RATE, 3),
         }
 
-    def push(self, frames: list[Any]) -> list[dict[str, Any]]:
-        """Consume 30 ms frames and return chunk events."""
+    def push(self, frames: list[Any], positions: list[int] | None = None) -> list[dict[str, Any]]:
+        """Consume 30 ms frames and return chunk events.
+
+        ``positions`` holds the sample offset of every frame in the capture
+        stream, which is what a recording's labels are timed against; without it
+        the frames are taken to be contiguous.
+        """
         events: list[dict[str, Any]] = []
-        for frame in frames:
+        for index, frame in enumerate(frames):
+            start = positions[index] if positions is not None else self.cursor
+            self.cursor = start + VAD_FRAME
             speech = self._is_speech(frame)
             level = rms_level(frame)
 
             if not self.active:
                 self.pre.append(frame)
+                self.pre_starts.append(start)
                 if speech:
                     self.speech_run += 1
                 else:
@@ -425,7 +457,10 @@ class Segmenter:
                     self.active = True
                     self.started_at = time.time()
                     self.seg_frames = list(self.pre)
+                    self.seg_starts = list(self.pre_starts)
+                    self.seg_ends = [offset + VAD_FRAME for offset in self.seg_starts]
                     self.pre.clear()
+                    self.pre_starts.clear()
                     self.silence_run = 0
                     self.speech_run = 0
                     self.last_partial_at = len(self.seg_frames)
@@ -433,6 +468,8 @@ class Segmenter:
                 continue
 
             self.seg_frames.append(frame)
+            self.seg_starts.append(start)
+            self.seg_ends.append(start + VAD_FRAME)
             if speech:
                 self.silence_run = 0
             else:
@@ -444,19 +481,27 @@ class Segmenter:
             )
             if should_end:
                 frames_out = self.seg_frames[:]
+                trimmed = 0
                 if self.silence_run >= END_SILENCE_FRAMES:
-                    trim = min(self.silence_run, 6)
-                    frames_out = frames_out[:-trim] if len(frames_out) > trim else frames_out
+                    trimmed = min(self.silence_run, 6)
+                    frames_out = frames_out[:-trimmed] if len(frames_out) > trimmed else frames_out
                 if len(frames_out) >= MIN_SEGMENT_FRAMES:
-                    events.append(self._final_payload(frames_out))
+                    events.append(
+                        self._final_payload(frames_out, self.seg_starts[0], self.seg_ends[len(frames_out) - 1])
+                    )
                 self.segment_id += 1
                 tail = self.seg_frames[-PREROLL_FRAMES:]
+                tail_starts = self.seg_starts[-PREROLL_FRAMES:]
                 self.active = False
                 self.speech_run = 0
                 self.silence_run = 0
                 self.seg_frames = []
+                self.seg_starts = []
+                self.seg_ends = []
                 self.pre.clear()
                 self.pre.extend(tail)
+                self.pre_starts.clear()
+                self.pre_starts.extend(tail_starts)
                 events.append({"type": "speech", "speaking": False, "level": level})
                 continue
 
@@ -466,7 +511,7 @@ class Segmenter:
                 and frames_since_partial >= PARTIAL_EVERY_FRAMES
             ):
                 self.last_partial_at = len(self.seg_frames)
-                events.append(self._partial_payload(self.seg_frames[:]))
+                events.append(self._partial_payload(self.seg_frames[:], self.seg_starts[0], self.seg_ends[-1]))
 
         return events
 
@@ -738,8 +783,9 @@ class MacTapCapture:
     MAGIC = b"RSTP"
     HEADER_SIZE = 12
 
-    def __init__(self, binary: str) -> None:
+    def __init__(self, binary: str, raw_sink: Callable[[Any], None] | None = None) -> None:
         self.binary = binary
+        self.raw_sink = raw_sink
         self.process: subprocess.Popen | None = None
         self.rate = 0
         self.channels = 1
@@ -808,6 +854,9 @@ class MacTapCapture:
                 continue
             samples = np.frombuffer(buffer[:usable], dtype="<f4")
             buffer = buffer[usable:]
+            if self.raw_sink is not None:
+                # The source rate stream, before the recogniser's 16 kHz copy.
+                self.raw_sink(samples)
             converted = resampler.process(samples)
             if converted.size:
                 pending = np.concatenate((pending, converted))
@@ -986,6 +1035,7 @@ class Engine:
         self.reader_thread: threading.Thread | None = None
         self.asr: LocalAsr | None = None
         self.asr_worker: AsrWorker | None = None
+        self.recorder: SessionRecorder | None = None
         self.glossary = Glossary()
         self._load_glossary_file(args.glossary)
         self.stats = {"blocks": 0, "speechChunks": 0, "lastError": None}
@@ -1008,6 +1058,32 @@ class Engine:
             return
         self.glossary.load(raw)
         log(f"glossary loaded from {path}: {len(self.glossary.terms)} terms")
+
+    # --------------------------------------------------------------- recording
+    def _make_recorder(self, rate: int) -> Any:
+        """Start a session recorder when ``--record`` names a file; None otherwise."""
+        path = (getattr(self.args, "record", "") or "").strip()
+        if not path:
+            return None
+        if SessionRecorder is None:
+            emit({"type": "recorder", "state": "error", "message": f"录音不可用：{_RECORDER_ERROR}"})
+            return None
+        recorder = SessionRecorder(path, rate, on_event=emit)
+        if not recorder.open():
+            return None
+        return recorder
+
+    def _record_final(self, chunk: dict[str, Any], text: str) -> None:
+        """Write one label for a finalized subtitle, timed against the recording."""
+        recorder = self.recorder
+        if recorder is None or "audioStartS" not in chunk or "audioEndS" not in chunk:
+            return
+        recorder.label(float(chunk["audioStartS"]), float(chunk["audioEndS"]), text)
+
+    def _close_recorder(self) -> None:
+        recorder, self.recorder = self.recorder, None
+        if recorder is not None:
+            recorder.close()
 
     # ---------------------------------------------------------------- control
     def start(self) -> None:
@@ -1033,7 +1109,7 @@ class Engine:
                         self.args.asr_compute,
                     )
                     draft.prepare()
-                self.asr_worker = AsrWorker(self.asr, draft, self.args.lang)
+                self.asr_worker = AsrWorker(self.asr, draft, self.args.lang, on_final=self._record_final)
                 self.asr_worker.start()
             except Exception as exc:
                 log(traceback.format_exc())
@@ -1052,14 +1128,17 @@ class Engine:
             "asrDevice": self.asr.device if self.asr is not None else "",
             "python": sys.version.split()[0],
         })
-        self.overlay.run()
-        # If the overlay cannot start (for example a Python build without Tk),
-        # keep capturing so the in-app subtitle stream still works.
-        while not self.stop.is_set():
-            self.stop.wait(0.4)
-        self.stop.set()
-        if self.asr_worker is not None:
-            self.asr_worker.stop()
+        try:
+            self.overlay.run()
+            # If the overlay cannot start (for example a Python build without Tk),
+            # keep capturing so the in-app subtitle stream still works.
+            while not self.stop.is_set():
+                self.stop.wait(0.4)
+        finally:
+            self.stop.set()
+            if self.asr_worker is not None:
+                self.asr_worker.stop()
+            self._close_recorder()
 
     def _read_stdin(self) -> None:
         for line in sys.stdin:
@@ -1132,13 +1211,17 @@ class Engine:
     def _soundcard_source(self) -> tuple[str, Any]:
         mic = self._find_loopback()
         name = str(mic.name)
+        recorder = self._make_recorder(SAMPLE_RATE)
+        self.recorder = recorder
 
         def generator() -> Any:
-            with mic.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=BLOCK_FRAMES) as recorder:
+            with mic.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=BLOCK_FRAMES) as stream:
                 while not self.stop.is_set():
-                    block = recorder.record(numframes=BLOCK_FRAMES)
+                    block = stream.record(numframes=BLOCK_FRAMES)
                     if block is None or len(block) == 0:
                         continue
+                    if recorder is not None:
+                        recorder.write(block)
                     yield block
 
         return name, generator()
@@ -1147,6 +1230,11 @@ class Engine:
         capture = MacTapCapture(binary)
         capture.start()
         name = f"macOS 系统输出（CoreAudio Tap，{capture.rate} Hz）"
+        recorder = self._make_recorder(capture.rate)
+        self.recorder = recorder
+        # The tap delivers 48 kHz; the recording keeps that stream and the
+        # recogniser gets its own 16 kHz copy.
+        capture.raw_sink = recorder.write if recorder is not None else None
 
         def generator() -> Any:
             try:
@@ -1169,6 +1257,7 @@ class Engine:
         segmenter = Segmenter(self.args.lang)
         level_at = 0.0
         last_speech_emit = 0.0
+        processed = 0
         try:
             for block in blocks:
                 if self.stop.is_set():
@@ -1183,13 +1272,12 @@ class Engine:
                     last_speech_emit = now
                     emit({"type": "speech", "speaking": True, "level": level})
 
-                # Split the 100 ms block into 30 ms VAD frames.
-                frames = []
-                for start in range(0, len(block), VAD_FRAME):
-                    frame = block[start:start + VAD_FRAME]
-                    if len(frame) == VAD_FRAME:
-                        frames.append(frame)
-                for event in segmenter.push(frames):
+                # Split the 100 ms block into 30 ms VAD frames, each carrying where it
+                # sits in the capture stream so chunks can be located in a recording.
+                starts = range(0, len(block) - VAD_FRAME + 1, VAD_FRAME)
+                frames = [block[start:start + VAD_FRAME] for start in starts]
+                positions = [processed + start for start in starts]
+                for event in segmenter.push(frames, positions):
                     if event.get("type") == "speech":
                         self.speaking = bool(event.get("speaking"))
                         if self.speaking:
@@ -1201,6 +1289,7 @@ class Engine:
                             self.asr_worker.submit(event)
                         else:
                             emit(event)
+                processed += len(block)
         except Exception as exc:
             self.stats["lastError"] = str(exc)
             log(traceback.format_exc())
@@ -1228,6 +1317,11 @@ def main() -> int:
     parser.add_argument("--asr-device", default="cpu", choices=["cpu", "cuda", "auto"])
     parser.add_argument("--asr-compute", default="int8")
     parser.add_argument("--glossary", default="")
+    parser.add_argument(
+        "--record",
+        default="",
+        help="把采集到的原始音频录成 WAV，并在同名 .txt 里写 Audacity 标签；留空不录",
+    )
     parser.add_argument("--tap-binary", default="", help="path to the macOS system audio tap helper")
     parser.add_argument("--overlay-binary", default="", help="path to the macOS native overlay helper")
     args = parser.parse_args()

@@ -48,6 +48,14 @@ if (argv.includes('-c')) {
 }
 const mode = process.env.FAKE_ENGINE_MODE || 'happy'
 const logFile = process.env.FAKE_ENGINE_LOG
+const argvFile = process.env.FAKE_ENGINE_ARGV
+if (argvFile) {
+  try {
+    fs.writeFileSync(argvFile, JSON.stringify(argv))
+  } catch {
+    // the host may already have removed the temporary directory
+  }
+}
 const emit = (event) => process.stdout.write(JSON.stringify(event) + '\\n')
 let buffer = ''
 process.stdin.on('data', (chunk) => {
@@ -78,6 +86,15 @@ emit({ type: 'level', level: 0.42 })
 emit({ type: 'speech', speaking: true })
 if (mode === 'crash') {
   setTimeout(() => process.exit(1), 120)
+} else if (mode === 'recording') {
+  const record = argv[argv.indexOf('--record') + 1]
+  setTimeout(() => emit({ type: 'recorder', state: 'started', path: record, labels: record.replace(/\\.wav$/, '.txt'), rate: 48000 }), 20)
+  setTimeout(() => emit({ type: 'recorder', state: 'stopped', path: record, labels: record.replace(/\\.wav$/, '.txt'), rate: 48000, seconds: 1.5 }), 60)
+} else if (mode === 'recorder-error') {
+  const record = argv[argv.indexOf('--record') + 1]
+  setTimeout(() => emit({ type: 'recorder', state: 'started', path: record, labels: record.replace(/\\.wav$/, '.txt'), rate: 48000 }), 20)
+  setTimeout(() => emit({ type: 'recorder', state: 'error', labelsOnly: true, message: '无法创建标签文件：No space left on device' }), 40)
+  setTimeout(() => emit({ type: 'recorder', state: 'error', message: '录音写入失败：No space left on device' }), 80)
 } else if (mode === 'two-lines') {
   // Two finals that differ, so the second one is not served from the cache.
   setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: '田中さんは来ない', final: true, language: 'ja', durationMs: 900, asrMs: 9 }), 20)
@@ -95,6 +112,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy', prepa
   fs.writeFileSync(enginePath, FAKE_ENGINE)
   fs.chmodSync(enginePath, 0o755)
   const engineLog = path.join(dir, 'engine-commands.log')
+  const engineArgvFile = path.join(dir, 'engine-argv.json')
   const pluginLog = path.join(dir, 'DSHRealtimeSubtitles', 'plugin.log')
 
   const previous = {
@@ -102,6 +120,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy', prepa
     LOCALAPPDATA: process.env.LOCALAPPDATA,
     FAKE_ENGINE_MODE: process.env.FAKE_ENGINE_MODE,
     FAKE_ENGINE_LOG: process.env.FAKE_ENGINE_LOG,
+    FAKE_ENGINE_ARGV: process.env.FAKE_ENGINE_ARGV,
   }
   // The pinned translation model lives under DSH_HOME, so a test never reads
   // or writes the real one under ~/.dsh.
@@ -109,6 +128,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy', prepa
   process.env.LOCALAPPDATA = dir
   process.env.FAKE_ENGINE_MODE = mode
   process.env.FAKE_ENGINE_LOG = engineLog
+  process.env.FAKE_ENGINE_ARGV = engineArgvFile
 
   const disposers = []
   let route = null
@@ -153,6 +173,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy', prepa
           .map((line) => JSON.parse(line))
       : []
   const pluginLogText = () => (fs.existsSync(pluginLog) ? fs.readFileSync(pluginLog, 'utf8') : '')
+  const engineArgv = () => (fs.existsSync(engineArgvFile) ? JSON.parse(fs.readFileSync(engineArgvFile, 'utf8')) : [])
   const dispose = async () => {
     // Stop the engine first: the plugin's own disposer only asks it to quit and
     // kills it 800 ms later, which would race with removing the fake's log file.
@@ -175,7 +196,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy', prepa
     fs.rmSync(dir, { recursive: true, force: true })
   }
 
-  return { request, state, engineCommands, pluginLogText, dir, dispose }
+  return { request, state, engineCommands, engineArgv, pluginLogText, dir, dispose }
 }
 
 const stubTranslator = (translate) => ({ resolve: (spec) => spec, translate })
@@ -478,6 +499,76 @@ test('an engine crash clears the speaking state and reports the exit code', { sk
   assert.equal(state.running, false)
   assert.equal(state.speaking, false)
   assert.equal(state.level, 0)
+})
+
+test('recordAudio records the session and follows the recorder state', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    config: { recordAudio: true },
+    mode: 'recording',
+    services: { translator: stubTranslator(async () => '你好') },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const started = await waitFor(async () => {
+    const current = await harness.state()
+    return current.recording ? current : null
+  }, 'the recording to start')
+
+  // The engine is handed one path under the plugin's data directory, and it
+  // refuses to overwrite an existing file.
+  const argv = harness.engineArgv()
+  const file = argv[argv.indexOf('--record') + 1]
+  assert.equal(path.dirname(file), path.join(harness.dir, 'realtime-subtitles', 'recordings'))
+  assert.match(path.basename(file), /^\d{8}-\d{6}\.wav$/)
+  assert.equal(started.recording.path, file)
+  assert.equal(started.recording.labels, file.replace(/\.wav$/, '.txt'))
+  assert.equal(started.recording.rate, 48000)
+
+  await waitFor(async () => (await harness.state()).recording === null, 'the recording to be saved')
+  assert.match(harness.pluginLogText(), /recording saved/)
+  assert.equal((await harness.state()).running, true)
+})
+
+test('nothing is recorded unless the config asks for it', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '你好') } })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await waitFor(async () => {
+    const current = await harness.state()
+    return current.running ? current : null
+  }, 'the engine to be ready')
+
+  assert.equal(harness.engineArgv().includes('--record'), false)
+  assert.equal(state.recording, null)
+  assert.equal(state.recordingError, null)
+})
+
+test('a recorder error is reported without stopping the subtitles', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    config: { recordAudio: true },
+    mode: 'recorder-error',
+    services: { translator: stubTranslator(async () => '你好') },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  // Only the label file failed: the audio is still being recorded.
+  const labelsOnly = await waitFor(async () => {
+    const current = await harness.state()
+    return current.recording && current.recordingError ? current : null
+  }, 'the label error')
+  assert.match(labelsOnly.recordingError, /无法创建标签文件/)
+
+  const stopped = await waitFor(async () => {
+    const current = await harness.state()
+    return current.recording === null && current.recordingError ? current : null
+  }, 'the recorder error')
+  assert.match(stopped.recordingError, /录音写入失败/)
+  assert.equal(stopped.running, true)
+  assert.equal(stopped.phase, 'listening')
+  assert.equal(stopped.error, null)
 })
 
 test('POST /start validates the language and keeps the current overlay choice', { skip: SKIP }, async (t) => {

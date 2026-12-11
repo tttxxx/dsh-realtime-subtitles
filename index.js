@@ -491,6 +491,21 @@ export function apply(ctx, config = {}) {
   const glossaryPath = config.glossaryPath || path.join(dataDir, 'glossary.txt')
   let glossary = { text: '', terms: [], errors: [] }
 
+  // Recording is off unless the plugin config says `recordAudio: true`: a
+  // meeting is only ever recorded when the user asked for it.
+  const recordAudio = config.recordAudio === true
+  const recordingsDir = path.join(dataDir, 'recordings')
+
+  /** A recording path that sorts by time; the engine refuses to overwrite one. */
+  function recordingPath() {
+    const now = new Date()
+    const pad = (value) => String(value).padStart(2, '0')
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+      `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    return path.join(recordingsDir, `${stamp}.wav`)
+  }
+
   // The translation model can be pinned apart from the session default, and it
   // can also be a custom OpenAI-compatible endpoint that has nothing to do with
   // the Harness. The panel's choice lives next to the term table, so it survives
@@ -638,6 +653,9 @@ export function apply(ctx, config = {}) {
     lastFinalSegment: -1,
     device: '',
     vad: '',
+    // Filled in from the engine's `recorder` events while a session is recorded.
+    recording: null,
+    recordingError: null,
     startedAt: null,
     python: '',
     updatedAt: timestamp(),
@@ -652,6 +670,7 @@ export function apply(ctx, config = {}) {
       llmEndpoint: publicEndpoint(endpoint),
       preparation: state.preparation ? { ...state.preparation } : null,
       pending: state.pending ? { ...state.pending } : null,
+      recording: state.recording ? { ...state.recording } : null,
     }
   }
 
@@ -1242,6 +1261,8 @@ export function apply(ctx, config = {}) {
     instance.on('exit', (code) => {
       if (generation !== childGeneration) return
       child = null
+      // A recording the engine did not finish stays on disk as `<name>.wav.part`.
+      state.recording = null
       if (state.running && !stopping) {
         setError(new Error(`音频引擎已退出（代码 ${code}）`))
         state.running = false
@@ -1319,6 +1340,23 @@ export function apply(ctx, config = {}) {
       case 'overlay-error':
         state.overlayVisible = false
         state.error = event.message ? `桌面悬浮字幕不可用：${event.message}` : '桌面悬浮字幕不可用'
+        scheduleState()
+        break
+      case 'recorder':
+        // A recorder error never stops the session: the subtitles keep flowing.
+        if (event.state === 'started') {
+          state.recording = { path: event.path || '', labels: event.labels || '', rate: event.rate || 0 }
+          state.recordingError = null
+          log(`recording to ${state.recording.path} (${state.recording.rate} Hz)`)
+        } else if (event.state === 'stopped') {
+          state.recording = null
+          log(`recording saved: ${event.path || ''} (${event.seconds ?? 0}s)`)
+        } else {
+          // Only the label file failed: the audio is still being recorded.
+          if (!event.labelsOnly) state.recording = null
+          state.recordingError = event.message || '录音失败'
+          log(`recording error: ${state.recordingError}`)
+        }
         scheduleState()
         break
       case 'error':
@@ -1828,6 +1866,8 @@ export function apply(ctx, config = {}) {
     state.error = null
     state.startedAt = null
     state.lastFinalSegment = -1
+    state.recording = null
+    state.recordingError = null
     setPhase('preparing', '正在准备…')
     try {
       await ensurePythonDependencies()
@@ -1868,6 +1908,9 @@ export function apply(ctx, config = {}) {
       // The engine reads the term table at startup; the Host also pushes it
       // when the table is edited while the engine runs.
       args.push('--glossary', glossaryPath)
+      // The engine writes the capture stream to this WAV and every final
+      // subtitle to a label file next to it.
+      if (recordAudio) args.push('--record', recordingPath())
       const generation = ++childGeneration
       child = spawn(python, args, {
         windowsHide: true,

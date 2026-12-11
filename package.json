@@ -36,6 +36,7 @@
     "cordis.patch.yml",
     "engine/engine.py",
     "engine/glossary.py",
+    "engine/recorder.py",
     "engine/mac-tap.swift",
     "engine/mac-overlay.swift",
     "locale/*.json",

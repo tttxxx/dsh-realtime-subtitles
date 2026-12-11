@@ -75,6 +75,19 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 | `asrDevice` | `cpu` | 识别设备：`cpu`（int8）或 `cuda`（float16） |
 | `device` | 系统默认 | 音频采集设备名，透传给引擎的 `--device` |
 | `glossaryPath` | `$DSH_HOME/realtime-subtitles/glossary.txt` | 术语表文件路径，可在设置页编辑 |
+| `recordAudio` | `false` | 设为 `true` 时把每场会议录成 WAV（原始音频 + 字幕时间标签），见「录音」 |
+
+## 录音
+
+`recordAudio` 设为 `true` 后，每次启动识别都会在 `$DSH_HOME/realtime-subtitles/recordings/` 下写两个文件：`YYYYMMDD-HHMMSS.wav`（采集到的原始音频）和同名的 `.txt`（每条终稿字幕一行的时间标签）。默认不录。
+
+- **录的是什么**：macOS 上是 CoreAudio tap 抓到的 48 kHz 单声道系统输出；Windows / Linux 上是 `soundcard` 回环的 16 kHz 单声道。都是 16-bit PCM，Audacity 可直接打开剪辑。
+- **标签**：每行 `开始秒<TAB>结束秒<TAB>文本`，就是 Audacity 的标签格式。在 Audacity 里用「文件 → 导入 → 标签」选中这个 `.txt`，每条字幕会变成时间轴上的一个标记，对着文本挑出要删的段落即可。
+- **剪辑后重出字幕**：删掉一段后时间轴会前移，原来的标签就对不上了；用剪好的音频重跑一次识别再生成字幕。
+- **文件保护**：录音过程中文件名带 `.part` 后缀，正常结束才改成 `.wav`；进程被强杀时把 `.part` 改名成 `.wav` 仍能打开。已存在的同名文件不会被覆盖。
+- **出错不停字幕**：写盘落后超过 5 秒、磁盘写失败或单场超过 4 GB 时，录音会停止并在日志里说明原因，字幕照常进行；标签文件写不了时只丢标签，音频继续录。
+- **体积**：48 kHz 约 346 MB/小时，16 kHz 约 115 MB/小时。
+- 录音会把会议内容留在本机磁盘上，开始前请先告知参会者。
 
 ## 翻译引擎
 
