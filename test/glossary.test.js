@@ -13,6 +13,8 @@ import {
   buildTranslationSystemPrompt,
   compileGlossary,
   glossaryPromptJson,
+  matchGlossaryTerms,
+  missingGlossaryTargets,
   parseGlossary,
 } from '../glossary.js'
 
@@ -111,4 +113,30 @@ test('a compiled matcher can be applied directly', () => {
   const { terms } = parseGlossary('猫=猫咪')
   const compiled = compileGlossary(terms)
   assert.equal(applyGlossary('一只猫', compiled), '一只猫咪')
+})
+
+test('only the terms that occur in the line are matched', () => {
+  const { terms } = parseGlossary('AI=人工智能\nHollow Knight=空洞骑士\n猫=猫咪')
+  assert.deepEqual(matchGlossaryTerms('AI is everywhere', terms), [{ source: 'AI', target: '人工智能' }])
+  // `AIGC` is a different word; a source line is matched whatever its case.
+  assert.deepEqual(matchGlossaryTerms('AIGC rules', terms), [])
+  assert.deepEqual(matchGlossaryTerms('hollow knight is hard, 猫 too', terms), [
+    { source: 'Hollow Knight', target: '空洞骑士' },
+    { source: '猫', target: '猫咪' },
+  ])
+  assert.deepEqual(matchGlossaryTerms('', terms), [])
+  assert.deepEqual(matchGlossaryTerms('没有术语', null), [])
+})
+
+test('a term is missing only when neither its target nor its source is in the line', () => {
+  const { terms } = parseGlossary('Hollow Knight=空洞骑士')
+  assert.deepEqual(missingGlossaryTargets('空洞骑士的世界', terms), [])
+  // Left in the source language: the table is forced onto the line afterwards.
+  assert.deepEqual(missingGlossaryTargets('Hollow Knight 的世界', terms), [])
+  assert.deepEqual(missingGlossaryTargets('空壳骑士', terms), [{ source: 'Hollow Knight', target: '空洞骑士' }])
+  assert.deepEqual(missingGlossaryTargets('你好', terms), terms)
+  // Only the term that is missing is reported.
+  const { terms: more } = parseGlossary('Hollow Knight=空洞骑士\n猫=猫咪')
+  assert.deepEqual(missingGlossaryTargets('空洞骑士和猫咪', more), [])
+  assert.deepEqual(missingGlossaryTargets('空洞骑士和一只猫', more), [])
 })

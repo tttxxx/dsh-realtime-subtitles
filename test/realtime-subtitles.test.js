@@ -309,8 +309,9 @@ test('a final transcript is translated and pushed to the overlay', { skip: SKIP 
     state.segments.map((segment) => segment.translation),
     ['你好世界', '你好世界'],
   )
-  // The second final repeats the first one's text, so it must come from the cache.
-  assert.deepEqual(requested, ['こんにちは', 'こんにちは世界'])
+  // The second final repeats the first one's text, but the chain reaches a
+  // model, so the line before it is part of the key and it is translated again.
+  assert.deepEqual(requested, ['こんにちは', 'こんにちは世界', 'こんにちは世界'])
   // The chosen language is always sent to the translator; nothing is detected.
   assert.ok(specs.length > 0)
   for (const spec of specs) {
@@ -430,7 +431,7 @@ test('the glossary is rewritten onto the translation the panel shows', { skip: S
   assert.equal(tables[tables.length - 1].text, 'Hollow Knight=空洞骑士\n')
 })
 
-test('the glossary is injected into the translation prompt', { skip: SKIP }, async (t) => {
+test('only the terms of the line are injected into the translation prompt', { skip: SKIP }, async (t) => {
   const streamCalls = []
   const harness = await createHarness({
     services: {
@@ -438,7 +439,7 @@ test('the glossary is injected into the translation prompt', { skip: SKIP }, asy
         stream: (options) => {
           streamCalls.push(options)
           return (async function* () {
-            yield { type: 'text-delta', text: '空洞骑士' }
+            yield { type: 'text-delta', text: '你好世界' }
             yield { type: 'finish', reason: { kind: 'stop' } }
           })()
         },
@@ -448,7 +449,7 @@ test('the glossary is injected into the translation prompt', { skip: SKIP }, asy
   })
   t.after(() => harness.dispose())
 
-  await harness.request('POST', '/glossary', { text: 'Hollow Knight=空洞骑士\n' })
+  await harness.request('POST', '/glossary', { text: 'こんにちは=你好\n猫=猫咪\n' })
   await harness.request('POST', '/start', { sourceLanguage: 'ja' })
   await waitFor(async () => {
     const current = await harness.state()
@@ -458,7 +459,9 @@ test('the glossary is injected into the translation prompt', { skip: SKIP }, asy
   }, 'both segments to be translated')
 
   assert.ok(streamCalls.length > 0)
-  assert.match(streamCalls[0].system, /术语对照表：\{"Hollow Knight":"空洞骑士"\}/)
+  assert.match(streamCalls[0].system, /术语对照表：\{"こんにちは":"你好"\}/)
+  // A term the line does not contain is left out, so it cannot be used by mistake.
+  assert.doesNotMatch(streamCalls[0].system, /猫咪/)
 })
 
 test('an engine crash clears the speaking state and reports the exit code', { skip: SKIP }, async (t) => {
@@ -586,11 +589,12 @@ test('auto previews drafts on the fast route and sends finals to the model', { s
     state.segments.map((segment) => segment.translation),
     ['模型译文', '模型译文'],
   )
-  // Only the draft went to Bing; the repeated final came from the cache.
+  // Only the draft went to Bing; each final was translated by the model, which
+  // reads a different line before it the second time.
   assert.deepEqual(providers, ['こんにちは'])
-  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls.length, 2)
   // The model is told how to write, not just what to translate.
-  assert.match(streamCalls[0].system, /意译优先/)
+  assert.match(streamCalls[0].system, /准确优先/)
 })
 
 test('the model sees the lines before the one it translates', { skip: SKIP }, async (t) => {
@@ -666,9 +670,10 @@ test('a custom chain falls through to the next engine and skips the others', { s
     state.segments.map((segment) => segment.translation),
     ['模型译文', '模型译文'],
   )
-  // Only the first engine of the chain is ever asked.
-  assert.deepEqual(providers, ['google', 'google'])
-  assert.equal(streamCalls.length, 2)
+  // Only the first engine of the chain is ever asked: once for the draft and
+  // once for each final, which differ by the line before them.
+  assert.deepEqual(providers, ['google', 'google', 'google'])
+  assert.equal(streamCalls.length, 3)
   assert.match(harness.pluginLogText(), /translator google failed: google is down/)
 })
 
@@ -816,7 +821,7 @@ test('POST /llm-config pins the model, uses it for the next line and stores it',
 
   await harness.request('POST', '/start', { sourceLanguage: 'ja' })
   await translatedState(harness, 'both segments to be translated')
-  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls.length, 2)
   assert.equal(streamCalls[0].provider, 'fake')
   assert.equal(streamCalls[0].model, 'pinned-model')
 
@@ -1016,7 +1021,7 @@ test('a custom endpoint translates without the Harness model service', { skip: S
   assert.doesNotMatch(JSON.stringify(await harness.state()), /sk-test-123/)
   assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
 
-  await harness.request('POST', '/glossary', { text: '猫=猫咪\n' })
+  await harness.request('POST', '/glossary', { text: 'こんにちは=端点译文\n猫=猫咪\n' })
   await harness.request('POST', '/start', { sourceLanguage: 'ja' })
   const state = await translatedState(harness, 'both segments to be translated')
   assert.deepEqual(
@@ -1024,8 +1029,9 @@ test('a custom endpoint translates without the Harness model service', { skip: S
     ['端点译文', '端点译文'],
   )
 
-  // The second final repeats the first, so it is served from the cache.
-  assert.equal(endpoint.requests.length, 1)
+  // The second final repeats the first, but it follows another line, so the
+  // model is asked again.
+  assert.equal(endpoint.requests.length, 2)
   const [call] = endpoint.requests
   assert.equal(call.method, 'POST')
   assert.equal(call.url, '/v1/chat/completions')
@@ -1038,9 +1044,15 @@ test('a custom endpoint translates without the Harness model service', { skip: S
     call.body.messages.map((message) => message.role),
     ['system', 'user'],
   )
-  assert.match(call.body.messages[0].content, /意译优先/)
-  assert.match(call.body.messages[0].content, /术语对照表：\{"猫":"猫咪"\}/)
+  assert.match(call.body.messages[0].content, /准确优先/)
+  assert.match(call.body.messages[0].content, /术语对照表：\{"こんにちは":"端点译文"\}/)
+  assert.doesNotMatch(call.body.messages[0].content, /猫咪/)
   assert.equal(call.body.messages[1].content, 'Japanese subtitle:\nこんにちは世界')
+  // The second request reads the first line as context.
+  assert.equal(
+    endpoint.requests[1].body.messages[1].content,
+    '前文（只作参考，不要翻译）：\nこんにちは世界 → 端点译文\n\nJapanese subtitle:\nこんにちは世界',
+  )
   assert.match(
     harness.pluginLogText(),
     new RegExp(`translation endpoint set to ${endpoint.baseUrl} model=deepseek-chat \\(key stored\\)`),
@@ -1233,7 +1245,7 @@ test('a stored custom endpoint is read at startup and used', { skip: SKIP }, asy
     state.segments.map((segment) => segment.translation),
     ['端点译文', '端点译文'],
   )
-  assert.equal(endpoint.requests.length, 1)
+  assert.equal(endpoint.requests.length, 2)
   assert.equal(endpoint.requests[0].headers.authorization, 'Bearer sk-test-123')
   assert.doesNotMatch(harness.pluginLogText(), /sk-test-123/)
 
@@ -1259,7 +1271,9 @@ test('a pending custom endpoint request is cancelled when the run stops', { skip
   const saved = await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'stuck' })
   assert.equal(saved.status, 200)
   await harness.request('POST', '/start', { sourceLanguage: 'ja' })
-  await waitFor(() => endpoint.requests.length === 1, 'the endpoint to be called')
+  // Both lines reach the endpoint about 20 ms apart, so this waits for the
+  // first of them rather than for an exact count.
+  await waitFor(() => endpoint.requests.length >= 1, 'the endpoint to be called')
   assert.equal(endpoint.requests[0].closed, false)
 
   const stopped = await harness.request('POST', '/stop')
@@ -1289,9 +1303,204 @@ test('a model that refuses the sampling knobs is retried without them', { skip: 
     state.segments.map((segment) => segment.translation),
     ['推理译文', '推理译文'],
   )
-  assert.equal(endpoint.requests.length, 2)
+  // The first final is sent twice, with and without the knobs; the second one
+  // follows another line, so it is sent once more.
+  assert.equal(endpoint.requests.length, 3)
   assert.equal(endpoint.requests[0].body.max_tokens, 512)
   assert.equal(endpoint.requests[0].body.temperature, 0)
   assert.deepEqual(Object.keys(endpoint.requests[1].body).sort(), ['messages', 'model', 'stream'])
   assert.doesNotMatch(harness.pluginLogText(), /custom endpoint failed/)
+})
+
+// A model that answers with a fixed text, or with a text chosen from the prompt.
+function llmAnswering(pick) {
+  const streamCalls = []
+  return {
+    streamCalls,
+    services: {
+      llm: {
+        stream: (options) => {
+          streamCalls.push(options)
+          const text = typeof pick === 'function' ? pick(options, streamCalls.length) : pick
+          return (async function* () {
+            yield { type: 'text-delta', text }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
+    },
+  }
+}
+
+test('a model that ignored a term is asked again with the term named', { skip: SKIP }, async (t) => {
+  const { streamCalls, services } = llmAnswering((options) => (/本行必须使用这些译名/.test(options.system) ? '你好地球' : '你好'))
+  const harness = await createHarness({ services })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/glossary', { text: '世界=地球\n' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好地球', '你好地球'],
+  )
+  // One answer and one retry per final.
+  assert.equal(streamCalls.length, 4)
+  assert.doesNotMatch(streamCalls[0].system, /本行必须使用这些译名/)
+  assert.match(streamCalls[1].system, /本行必须使用这些译名：\{"世界":"地球"\}/)
+})
+
+test('a retry that still ignores the term keeps the first answer', { skip: SKIP }, async (t) => {
+  const { streamCalls, services } = llmAnswering('你好')
+  const harness = await createHarness({ services })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/glossary', { text: '世界=地球\n' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好', '你好'],
+  )
+  assert.equal(streamCalls.length, 4)
+  assert.match(harness.pluginLogText(), /glossary terms not used: 世界/)
+})
+
+test('a term the model left in the source language needs no retry', { skip: SKIP }, async (t) => {
+  const { streamCalls, services } = llmAnswering('你好世界')
+  const harness = await createHarness({ services })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/glossary', { text: '世界=地球\n' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+
+  // The table is forced onto the line afterwards, so it already reads right.
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好地球', '你好地球'],
+  )
+  assert.equal(streamCalls.length, 2)
+  assert.doesNotMatch(harness.pluginLogText(), /glossary terms not used/)
+})
+
+test('an answer that is not one subtitle line falls through to the next engine', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async () => '必应译文'),
+      ...stubLlm(streamCalls, '你好\n（这是解释）'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['必应译文', '必应译文'],
+  )
+  assert.equal(streamCalls.length, 2)
+})
+
+test('a line that comes back untranslated falls through to the next engine', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async () => '必应译文'),
+      ...stubLlm(streamCalls, 'こんにちは世界'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['必应译文', '必应译文'],
+  )
+  assert.equal(streamCalls.length, 2)
+})
+
+test('a labelled and quoted answer is shown as the line alone', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({ services: stubLlm(streamCalls, '译文：“你好世界”') })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好世界', '你好世界'],
+  )
+})
+
+test('the translation instruction can be rewritten and restored', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({ services: stubLlm(streamCalls, '模型译文') })
+  t.after(() => harness.dispose())
+  const instructionPath = path.join(harness.dir, 'realtime-subtitles', 'instruction.txt')
+
+  const initial = await harness.request('GET', '/instruction')
+  assert.equal(initial.status, 200)
+  assert.equal(initial.body.custom, false)
+  assert.match(initial.body.text, /准确优先/)
+
+  const saved = await harness.request('POST', '/instruction', { text: '  只用东北话翻译。  ' })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body, { text: '只用东北话翻译。', custom: true })
+  assert.equal(fs.readFileSync(instructionPath, 'utf8'), '只用东北话翻译。\n')
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await translatedState(harness, 'both segments to be translated')
+  // The model is told what the user wrote, and nothing else: the table is empty.
+  assert.equal(streamCalls[0].system, '只用东北话翻译。')
+  assert.equal(streamCalls[1].system, '只用东北话翻译。')
+
+  const reset = await harness.request('POST', '/instruction', { text: '' })
+  assert.equal(reset.status, 200)
+  assert.equal(reset.body.custom, false)
+  assert.match(reset.body.text, /准确优先/)
+  assert.equal(fs.existsSync(instructionPath), false)
+})
+
+test('a stored instruction is read at startup, and a bad one is refused', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({
+    prepare: (dir) => {
+      fs.mkdirSync(path.join(dir, 'realtime-subtitles'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'realtime-subtitles', 'instruction.txt'), '开机读到的指令\n')
+    },
+    services: stubLlm(streamCalls, '模型译文'),
+  })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.request('GET', '/instruction')
+  assert.deepEqual(initial.body, { text: '开机读到的指令', custom: true })
+
+  const tooLong = await harness.request('POST', '/instruction', { text: '词'.repeat(6000) })
+  assert.equal(tooLong.status, 413)
+  assert.match(tooLong.body.error, /指令过长/)
+  const invalid = await harness.request('POST', '/instruction', { text: 42 })
+  assert.equal(invalid.status, 400)
+  // The refused writes changed nothing.
+  assert.deepEqual((await harness.request('GET', '/instruction')).body, { text: '开机读到的指令', custom: true })
+})
+
+test('the custom endpoint is given the same instruction', { skip: SKIP }, async (t) => {
+  const endpoint = await stubEndpoint(() => chatAnswer('端点译文'))
+  const harness = await createHarness()
+  t.after(async () => {
+    await harness.dispose()
+    await endpoint.close()
+  })
+
+  await harness.request('POST', '/llm-endpoint', { baseUrl: endpoint.baseUrl, model: 'deepseek-chat' })
+  await harness.request('POST', '/instruction', { text: '只用东北话翻译。' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await translatedState(harness, 'both segments to be translated')
+  assert.equal(endpoint.requests[0].body.messages[0].content, '只用东北话翻译。')
 })

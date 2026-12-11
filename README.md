@@ -88,7 +88,15 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 
 预设 `auto` 把两件事分开：草稿走 Bing 保住预览速度，终稿先走会话模型（失败再退到 Bing、Google），因为终稿才是留在屏幕上的那一行。`llm-bing`、`bing-llm` 是两档主备组合，草稿和终稿走同一条链。自定义链只能写在配置里，面板会显示为「自定义（配置）」。
 
-模型翻译终稿时会带上最近三行的原文和译文作为前文（只作参考，不翻译），用来保持人名、称呼和语气连贯；提示词要求意译、保留语气、专有名词用通行译名。
+模型翻译终稿时会带上最近三行的原文和译文作为前文（只作参考，不翻译），用来保持人名、称呼和术语前后一致。默认提示词按项目会议和软件技术内容来写：准确优先，产品名、代码标识符和 AI 术语保留原文，数字与版本号原样保留，去掉语气词、补全碎句，保留说话人的确定程度。前文也是答案的一部分，所以同一句话换了前文会重新翻译，不会拿旧结果顶替。
+
+### 翻译指令
+
+模型收到的系统提示词可以在右侧面板的「翻译指令」里改：写自己的要求（例如团队内部的叫法、某个产品想用的中文名），点「保存」后下一行生效；「恢复默认」回到内置提示词。指令存在 `$DSH_HOME/realtime-subtitles/instruction.txt`（上限 16 KB），留空等于默认，删掉文件也一样。引擎链里没有 `llm` 时这张卡片不显示，因为 Bing、Google 不读提示词。
+
+### 译文校验
+
+每个引擎返回的文本都会先整理一遍再上屏：去掉 `译文：` 这类前缀和整句的引号；空内容、多行内容（模型顺带解释了）以及和原文一模一样的日语（没翻）都算失败，这一行落到链上后面的引擎。所以模型答得不合格时，字幕会退回 Bing 或 Google，而不是把解释显示出来。
 
 ### 翻译模型
 
@@ -140,9 +148,9 @@ Hollow Knight=空洞骑士
 它在两个地方生效：
 
 - **输出侧强制替换**：译文出来后再套一遍术语表，机器翻错了也能改成你的写法。长词优先（`Hollow Knight` 赢过 `Hollow`），ASCII 词只在单词边界命中（`AI` 不会命中 `AIGC`），中文与日文按普通子串匹配；整张表一次扫过，两个词不会互相接力，译名里包含原词的（`猫` → `猫咪`）也不会越改越长。
-- **翻译提示词注入**：同一张表以 JSON 追加到模型提示词后面，模型第一次就按你的术语译。
+- **翻译提示词注入**：这一行里出现的词条以 JSON 追加到模型提示词后面，模型第一次就按你的术语译；这一行没有的词条不会塞进去，免得模型张冠李戴。如果模型还是没用上（译名和原词都没出现在译文里），插件会点名这些词再让它译一次，仍不用就保留第一次的译文并在日志里记一条 `glossary terms not used`。译文里留着原词的不会重试——输出侧的强制替换会把它改过来。
 
-语法有误的行会被标出行号并拒绝保存，磁盘上原有的术语表继续生效。表存在 `glossaryPath`（默认 `$DSH_HOME/realtime-subtitles/glossary.txt`），也可以离线编辑，或者用 `python3 engine/glossary.py <文件>` 检查一遍。
+语法有误的行会被标出行号并拒绝保存，磁盘上原有的术语表继续生效。保存成功会清空翻译缓存，下一句按新表重译。表存在 `glossaryPath`（默认 `$DSH_HOME/realtime-subtitles/glossary.txt`），也可以离线编辑，或者用 `python3 engine/glossary.py <文件>` 检查一遍。
 
 ## 低延迟设计
 
@@ -159,8 +167,9 @@ Hollow Knight=空洞骑士
 - `engine/mac-tap.swift` / `engine/mac-overlay.swift`：macOS 的系统输出采集与原生悬浮层，启动时用 `xcrun swiftc` 编译到 `engine/.build/`。
 - `engine/glossary.py`：术语表规则（解析 + 强制替换），悬浮层用它把术语写进译文。
 - `index.js`：Host 插件。启动/停止 Python 引擎，调用 Harness `translator` 翻译草稿和最终稿，通过同源 HTTP + SSE 向 Web 面板推送状态。
-- `glossary.js`：与 `engine/glossary.py` 同一套规则的 JavaScript 实现，Web 面板用它改写译文；两侧共用 `test/fixtures/glossary-cases.json`，规则跑偏就会有测试失败。
-- `client.js`：左侧栏图标、主面板页面、实时字幕流、悬浮层设置和术语表编辑框。
+- `glossary.js`：与 `engine/glossary.py` 同一套规则的 JavaScript 实现，Web 面板用它改写译文，模型提示词只用它挑出这一行命中的词条；两侧共用 `test/fixtures/glossary-cases.json`，规则跑偏就会有测试失败。
+- `translation.js`：整理并校验每个引擎的译文（去前缀与引号，拒收多行和没翻译的原文），不合格的译文交给链上下一级。
+- `client.js`：左侧栏图标、主面板页面、实时字幕流、悬浮层设置、术语表与翻译指令编辑框。
 - `cordis.patch.yml`：挂载插件使用的匿名翻译服务（`@deepseek-ai/dsh-experimental-translator`）与插件自身。
 
 ## 说明与限制
@@ -173,7 +182,7 @@ Hollow Knight=空洞骑士
 
 ## English
 
-A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the model, or a custom order set with `translationEngine`) can be switched from the panel at any time. The model behind the `llm` engine can be pinned to any text model the Harness offers, or pointed at your own OpenAI-compatible endpoint (base URL, model name and an optional key that is stored only on this machine); without a pin it follows the session default.
+A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the model, or a custom order set with `translationEngine`) can be switched from the panel at any time. The model behind the `llm` engine can be pinned to any text model the Harness offers, or pointed at your own OpenAI-compatible endpoint (base URL, model name and an optional key that is stored only on this machine); without a pin it follows the session default. Its system prompt can be rewritten from the panel, and only the glossary terms that occur in a line are put into its prompt.
 
 Install:
 

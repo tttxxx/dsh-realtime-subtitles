@@ -32,6 +32,7 @@
     "index.js",
     "client.js",
     "glossary.js",
+    "translation.js",
     "cordis.patch.yml",
     "engine/engine.py",
     "engine/glossary.py",

@@ -14,7 +14,8 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import os from 'node:os'
 import { createInterface } from 'node:readline'
-import { applyGlossary, buildTranslationSystemPrompt, parseGlossary } from './glossary.js'
+import { applyGlossary, buildTranslationSystemPrompt, glossaryPromptJson, matchGlossaryTerms, missingGlossaryTargets, parseGlossary } from './glossary.js'
+import { cleanTranslation } from './translation.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ENGINE = path.join(HERE, 'engine', 'engine.py')
@@ -57,6 +58,9 @@ const MAX_SEGMENTS = 80
 // reads as context.
 const RECENT_FINALS = 4
 const MAX_GLOSSARY_BYTES = 64 * 1024
+// The instruction the model translates by can be rewritten in the panel. It is
+// a few lines of prose, not a document, so a small cap is enough.
+const MAX_INSTRUCTION_BYTES = 16 * 1024
 // A provider or model id travels through the settings file and the panel, so it
 // must be a short plain string: no control characters that could break a line.
 const MAX_LLM_ID_LENGTH = 200
@@ -117,19 +121,23 @@ const OPTIONAL_PACKAGES = ['webrtcvad-wheels']
 const PIP_MIRROR = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 const NETWORK_FAILURE = /timed out|timeout|connection|network|temporary failure|ssl|proxy|resolve|read error/i
 // The model is the only engine that can be told how to write, so its prompt
-// carries the house style: a literal rendering of Japanese or English reads
-// badly in Chinese, which is what the anonymous routes produce.
+// carries the house style: the lines are read in project meetings and at
+// software talks, where a product name left in English and a number kept as it
+// was said matter more than a literary rendering.
 const TRANSLATION_SYSTEM_PROMPT = [
-  '你是专业的影视字幕译者，把视频里的日语或英语台词翻译成简体中文，译文会直接显示在屏幕上。',
+  '你是专业的技术会议译者，把日语或英语的项目会议和软件技术分享翻译成简体中文，译文会直接显示在屏幕上。听众是参加项目会议的工程师，他们靠这行字跟上讨论。',
   '',
   '翻译要求：',
-  '- 意译优先：按中文母语者说话的习惯来写，不逐词直译，不照搬原文语序。',
-  '- 敬语和委婉说法转成中文里自然的礼貌表达，不要译成「您」「请允许我」「我将要」这类生硬的书面语。',
-  '- 中文常省略主语和代词，原文里的「あなた」「彼」「彼女」「you」不必逐个译出。',
-  '- 口语、语气词、玩笑和俚语保留语气；习语和比喻译出意思，不译字面。',
-  '- 人名、地名、作品名和专有名词用通行译名；术语对照表里的词必须按表译出。',
-  '- 译文简短，一行尽量不超过 20 个字。',
-  '- 原文有错字或识别错误时，按上下文猜出说话人真正想说的意思再译。',
+  '- 准确优先：技术内容不能想当然，条件、因果、否定和限定词都要译出来；拿不准的地方按字面译，不要补充原文没有的信息。',
+  '- 按中文母语者说话的习惯来写，不逐词直译，不照搬原文语序。',
+  '- 原文是语音识别的结果，可能有同音错字、重复和半句话：去掉无意义的语气词和重复，把碎句补成通顺的完整句；技术词识别错了时，按上下文还原成最可能的原词。',
+  '- 区分陈述、提问、提议、请求和决定，保留说话人的确定程度：「我觉得」「可能」「大概」不能译成断言。',
+  '- 产品名、API、库名、框架名、命令、代码标识符、文件名、路径和网址保留原文，不翻译；通用技术概念用通行中文（如 数据库、接口、部署、并发）。',
+  '- AI 领域的术语优先保留英文原词，尤其是 agent 一类的词（agent、sub-agent、multi-agent、agentic、tool call、token、embedding）：这类词硬译成中文常常失真，圈子里也直接说英文；拿不准的术语宁可保留原词，也不要硬凑一个中文译法。',
+  '- 术语对照表里的词必须按表译出。',
+  '- 人名保留原文，职务（部長、課長、PM、リーダー）译成中文；「さん」这类泛称按中文习惯省略。',
+  '- 数字、版本号、日期、单位、金额和百分比原样保留，不换算、不省略。',
+  '- 译文简短，一行尽量不超过 30 个字；宁可多几个字，也不要丢掉技术细节。',
   '- 只输出译文，不加引号、书名号、解释或说话人标记；用中文全角标点。',
 ].join('\n')
 
@@ -489,6 +497,45 @@ export function apply(ctx, config = {}) {
   // a restart without restarting the plugin and without touching the profile.
   const llmSettingsPath = path.join(dataDir, 'llm.json')
 
+  // The instruction the model translates by can be rewritten by the user. It
+  // lives next to the term table, and a copy of the built-in text is never
+  // stored: the built-in one changes with the plugin, and a stored copy would
+  // silently keep the old wording.
+  const instructionPath = path.join(dataDir, 'instruction.txt')
+
+  /** The stored instruction, or '' when the built-in one is in use. */
+  function readInstruction() {
+    let text = ''
+    try {
+      text = readFileSync(instructionPath, 'utf8')
+    } catch {
+      return ''
+    }
+    const trimmed = text.trim()
+    if (!trimmed) return ''
+    if (Buffer.byteLength(trimmed, 'utf8') > MAX_INSTRUCTION_BYTES) {
+      log(`ignored translation instruction in ${instructionPath}: larger than ${MAX_INSTRUCTION_BYTES} bytes`)
+      return ''
+    }
+    return trimmed === TRANSLATION_SYSTEM_PROMPT.trim() ? '' : trimmed
+  }
+
+  /** Store the instruction and return the one now in use. */
+  function writeInstruction(value) {
+    const trimmed = String(value ?? '').trim()
+    if (!trimmed || trimmed === TRANSLATION_SYSTEM_PROMPT.trim()) {
+      if (existsSync(instructionPath)) unlinkSync(instructionPath)
+      return ''
+    }
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(instructionPath, `${trimmed}\n`, 'utf8')
+    return trimmed
+  }
+
+  let instruction = readInstruction()
+  const translationInstruction = () => instruction || TRANSLATION_SYSTEM_PROMPT
+  const instructionPayload = () => ({ text: translationInstruction(), custom: Boolean(instruction) })
+
   /** The stored choices, or null when the file is absent or unreadable. */
   function readLlmSettings() {
     let text = ''
@@ -840,6 +887,25 @@ export function apply(ctx, config = {}) {
       log(`translation endpoint set to ${baseUrl} model=${model} (key ${apiKey ? 'stored' : 'none'})`)
       return json(response, 200, snapshot())
     }
+    if (request.method === 'GET' && sub === '/instruction') {
+      return json(response, 200, instructionPayload())
+    }
+    if (request.method === 'POST' && sub === '/instruction') {
+      const body = await readJson(request)
+      if (typeof body.text !== 'string') throw new HttpError(400, '请求格式无效')
+      if (Buffer.byteLength(body.text, 'utf8') > MAX_INSTRUCTION_BYTES) throw new HttpError(413, '指令过长')
+      try {
+        instruction = writeInstruction(body.text)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`instruction save failed: ${message}`)
+        throw new HttpError(500, `保存指令失败：${message}`)
+      }
+      // A line translated under the old instruction must not be served again.
+      translationCache.clear()
+      log(instruction ? `translation instruction saved: ${instruction.length} chars` : 'translation instruction reset to the default')
+      return json(response, 200, instructionPayload())
+    }
     if (request.method === 'POST' && sub === '/stop') {
       await stop('user')
       return json(response, 200, snapshot())
@@ -898,6 +964,9 @@ export function apply(ctx, config = {}) {
         return json(response, 500, { error: `保存术语表失败：${message}`, errors: [] })
       }
       glossary = { text: body.text, terms: parsed.terms, errors: [] }
+      // A line translated under the old table must not be served again: the
+      // model was handed other terms, and the check against them used those.
+      translationCache.clear()
       log(`glossary saved: ${parsed.terms.length} terms`)
       // A running engine paints the overlay, so it gets the new table at once.
       sendEngine({ cmd: 'glossary', text: glossary.text })
@@ -1418,6 +1487,7 @@ export function apply(ctx, config = {}) {
     // `auto` gives drafts and finals different chains; other presets share one.
     const chain = options.draft ? state.draftTranslationChain : state.translationChain
     const timeout = options.timeout ?? 12_000
+    const context = options.context ?? []
     const usesLlm = chain.includes('llm')
     // A custom endpoint is not a Harness model, so it is named by its own
     // address and model; nothing about the key goes into the cache key.
@@ -1426,24 +1496,33 @@ export function apply(ctx, config = {}) {
     // The key carries the chain and the model, so a line another engine
     // produced is never served after a switch.
     const model = custom ? `custom/${custom.model}@${custom.baseUrl}` : selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
-    const key = `${chain.join('>')}\u0000${model}\u0000${sourceLanguage}\u0000${text}`
+    // A model reads the lines before this one, so the same line behind other
+    // lines can come out differently: for a model the context is part of the
+    // answer, and therefore of the key. The engines that translate one line at
+    // a time never see it.
+    const contextKey = usesLlm && context.length > 0 ? context.map((item) => `${item.source}\u0001${item.translation ?? ''}`).join('\u0002') : ''
+    const key = `${chain.join('>')}\u0000${model}\u0000${sourceLanguage}\u0000${text}\u0000${contextKey}`
     // The cache keeps the untouched translation; the term table is applied by
-    // whoever shows the line, so editing the glossary needs no cache flush.
+    // whoever shows the line, so the table can change without a flush, while
+    // the prompt it was injected into does need one.
     const cached = translationCache.get(key)
     if (cached !== undefined) return cached
 
     for (const [index, engine] of chain.entries()) {
       const startedAt = Date.now()
       try {
-        const value = await runTranslationEngine(engine, {
+        const value = cleanTranslation(
+          await runTranslationEngine(engine, {
+            text,
+            sourceLanguage,
+            timeout,
+            selection,
+            context,
+            // An engine with another one behind it must leave time for that one.
+            signal: index < chain.length - 1 ? AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]) : lifetime.signal,
+          }),
           text,
-          sourceLanguage,
-          timeout,
-          selection,
-          context: options.context ?? [],
-          // An engine with another one behind it must leave time for that one.
-          signal: index < chain.length - 1 ? AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]) : lifetime.signal,
-        })
+        )
         if (value) {
           rememberTranslation(key, value)
           log(`translation engine=${engine} took=${Date.now() - startedAt}ms chars=${value.length}`)
@@ -1546,10 +1625,7 @@ export function apply(ctx, config = {}) {
 
   /** One engine's attempt at a line; an empty string means "ask the next one". */
   async function runTranslationEngine(engine, { text, sourceLanguage, timeout, selection, context, signal }) {
-    if (engine === 'llm') {
-      if (state.llmSource === 'custom') return endpointTranslate(text, sourceLanguage, timeout, signal, context)
-      return llmTranslate(text, sourceLanguage, selection, signal, context)
-    }
+    if (engine === 'llm') return modelTranslate({ text, sourceLanguage, timeout, selection, context, signal })
     const translator = ctx.get('translator')
     if (!translator) {
       // Say it once: a missing service would otherwise log on every line.
@@ -1614,9 +1690,15 @@ export function apply(ctx, config = {}) {
    * that speaks the format implements. A failure throws; the caller then asks
    * the next engine in the chain, exactly as it does for bing and google.
    */
-  async function requestEndpoint(userText, target, signal, timeout = 12_000) {
+  async function requestEndpoint(
+    userText,
+    target,
+    signal,
+    timeout = 12_000,
+    system = buildTranslationSystemPrompt(translationInstruction(), glossary.terms),
+  ) {
     const messages = [
-      { role: 'system', content: buildTranslationSystemPrompt(TRANSLATION_SYSTEM_PROMPT, glossary.terms) },
+      { role: 'system', content: system },
       { role: 'user', content: userText },
     ]
     const headers = { 'Content-Type': 'application/json' }
@@ -1655,50 +1737,81 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  /** A line through the custom endpoint; an empty string means "ask the next one". */
-  async function endpointTranslate(text, sourceLanguage, timeout, signal = lifetime.signal, context = []) {
-    if (!endpoint) return ''
-    try {
-      return await requestEndpoint(translationPrompt(text, sourceLanguage, context), endpoint, signal, timeout)
-    } catch (error) {
-      if (!lifetime.signal.aborted) log(`custom endpoint failed: ${safeMessage(error, endpoint.apiKey)}`)
-      return ''
-    }
-  }
-
-  async function llmTranslate(text, sourceLanguage, selection, signal = lifetime.signal, context = []) {
+  /** A line through the model the panel pinned, or '' when there is none to ask. */
+  async function streamTranslation(userText, system, selection, signal) {
     const llm = ctx.get('llm')
     if (!llm || !selection?.provider || !selection?.model) return ''
+    let output = ''
+    const stream = llm.stream({
+      provider: selection.provider,
+      model: selection.model,
+      temperature: 0,
+      maxTokens: 512,
+      system,
+      signal,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: userText,
+            },
+          ],
+        },
+      ],
+    })
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') output += chunk.text
+      if (chunk.type === 'finish') assertStreamFinished(chunk)
+    }
+    return output.trim()
+  }
+
+  /**
+   * One line through a model: the one the panel pinned, or the custom
+   * endpoint. An empty string means "ask the next engine".
+   *
+   * The prompt carries only the terms that occur in the line, and the answer
+   * is checked against them. A model that was handed `Hollow Knight=空洞骑士`
+   * and wrote something else anyway is asked once more, with the missing terms
+   * named; the first answer is kept when the second one is no better.
+   */
+  async function modelTranslate({ text, sourceLanguage, timeout, selection, context, signal }) {
+    const custom = state.llmSource === 'custom' ? endpoint : null
+    if (state.llmSource === 'custom' && !custom) return ''
+    const matched = matchGlossaryTerms(text, glossary.terms)
+    const userText = translationPrompt(text, sourceLanguage, context)
+    const ask = (system) =>
+      custom ? requestEndpoint(userText, custom, signal, timeout, system) : streamTranslation(userText, system, selection, signal)
+    // A cancelled run is not a failure, and an endpoint's error must not carry
+    // its key into the log.
+    const failure = (error) => {
+      if (lifetime.signal.aborted) return
+      if (custom) log(`custom endpoint failed: ${safeMessage(error, custom.apiKey)}`)
+      else log(`llm translation failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    let first = ''
     try {
-      let output = ''
-      const stream = llm.stream({
-        provider: selection.provider,
-        model: selection.model,
-        temperature: 0,
-        maxTokens: 512,
-        system: buildTranslationSystemPrompt(TRANSLATION_SYSTEM_PROMPT, glossary.terms),
-        signal,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: translationPrompt(text, sourceLanguage, context),
-              },
-            ],
-          },
-        ],
-      })
-      for await (const chunk of stream) {
-        if (chunk.type === 'text-delta') output += chunk.text
-        if (chunk.type === 'finish') assertStreamFinished(chunk)
-      }
-      return output.trim()
+      first = cleanTranslation(await ask(buildTranslationSystemPrompt(translationInstruction(), matched)), text)
     } catch (error) {
-      log(`llm translation failed: ${error instanceof Error ? error.message : String(error)}`)
+      failure(error)
       return ''
     }
+    if (!first) return ''
+    const missing = missingGlossaryTargets(first, matched)
+    if (!missing.length) return first
+    try {
+      const again = cleanTranslation(
+        await ask(`${buildTranslationSystemPrompt(translationInstruction(), matched)}\n本行必须使用这些译名：${glossaryPromptJson(missing)}`),
+        text,
+      )
+      if (again && missingGlossaryTargets(again, missing).length === 0) return again
+      log(`glossary terms not used: ${missing.map((term) => term.source).join(', ')}`)
+    } catch (error) {
+      failure(error)
+    }
+    return first
   }
 
   // ------------------------------------------------------------------ lifecycle

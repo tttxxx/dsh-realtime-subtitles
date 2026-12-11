@@ -110,6 +110,18 @@ window.__ModuleLoader__.load({
         'glossary.error.missing-source': '缺少原词',
         'glossary.error.missing-target': '缺少译名',
         'glossary.error.too-many': '术语太多（上限 500 条）',
+        'instruction.title': '翻译指令',
+        'instruction.hint': '模型翻译每一行时都会读到这段指令。改动保存后，下一行起生效。',
+        'instruction.save': '保存指令',
+        'instruction.saving': '保存中…',
+        'instruction.saved': '已保存',
+        'instruction.reset': '恢复默认',
+        'instruction.resetDone': '已恢复默认指令',
+        'instruction.custom': '使用自定义指令',
+        'instruction.default': '使用默认指令',
+        'instruction.loadFailed': '读取指令失败',
+        'instruction.saveFailed': '保存指令失败',
+        'instruction.staleHost': '插件未重启，请重启实时字幕插件',
         'footer.note': '本地识别 · 匿名翻译 · 音频不会上传',
         'empty.badge': '实时',
       },
@@ -214,6 +226,18 @@ window.__ModuleLoader__.load({
         'glossary.error.missing-source': 'Missing source term',
         'glossary.error.missing-target': 'Missing target term',
         'glossary.error.too-many': 'Too many terms (limit 500)',
+        'instruction.title': 'Translation instruction',
+        'instruction.hint': 'The model reads this before every line it translates. A saved change applies from the next line.',
+        'instruction.save': 'Save instruction',
+        'instruction.saving': 'Saving…',
+        'instruction.saved': 'Saved',
+        'instruction.reset': 'Restore default',
+        'instruction.resetDone': 'Default instruction restored',
+        'instruction.custom': 'Custom instruction in use',
+        'instruction.default': 'Default instruction in use',
+        'instruction.loadFailed': 'Could not load the instruction',
+        'instruction.saveFailed': 'Could not save the instruction',
+        'instruction.staleHost': 'Plugin not restarted: restart Live Subtitles',
         'footer.note': 'Local recognition · anonymous translation · audio never uploaded',
         'empty.badge': 'Live',
       },
@@ -632,6 +656,110 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function InstructionEditor({ t }) {
+      const [text, setText] = useState('')
+      const [custom, setCustom] = useState(false)
+      const [status, setStatus] = useState('idle')
+      const [message, setMessage] = useState('')
+
+      useEffect(() => {
+        let active = true
+        fetch(`${ROUTE}/instruction`, { cache: 'no-store' })
+          .then((response) => {
+            // The route only exists once the plugin host has loaded this version;
+            // the panel can be newer than the host after an update.
+            if (response.status === 404) throw new Error('stale-host')
+            return response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))
+          })
+          .then((value) => {
+            if (!active) return
+            setText(String(value?.text ?? ''))
+            setCustom(Boolean(value?.custom))
+            setStatus('idle')
+            setMessage('')
+          })
+          .catch((error) => {
+            if (!active) return
+            setStatus('error')
+            setMessage(error.message === 'stale-host' ? t('instruction.staleHost') : t('instruction.loadFailed'))
+          })
+        return () => {
+          active = false
+        }
+      }, [])
+
+      const save = useCallback(
+        async (next) => {
+          setStatus('saving')
+          setMessage('')
+          try {
+            const response = await fetch(`${ROUTE}/instruction`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text: next }),
+            })
+            const value = await response.json().catch(() => ({}))
+            if (!response.ok) {
+              setStatus('error')
+              setMessage(value?.error || t('instruction.saveFailed'))
+              return
+            }
+            setText(String(value?.text ?? ''))
+            setCustom(Boolean(value?.custom))
+            setStatus('saved')
+            setMessage(value?.custom ? t('instruction.saved') : t('instruction.resetDone'))
+          } catch {
+            setStatus('error')
+            setMessage(t('instruction.saveFailed'))
+          }
+        },
+        [t],
+      )
+
+      const statusText =
+        status === 'saving'
+          ? t('instruction.saving')
+          : status === 'saved' || status === 'error'
+            ? message
+            : custom
+              ? t('instruction.custom')
+              : t('instruction.default')
+
+      return h(
+        'section',
+        { className: 'rts-card rts-panel' },
+        h('h3', null, t('instruction.title')),
+        h('p', { className: 'rts-switch-hint', style: { margin: '0 0 9px' } }, t('instruction.hint')),
+        h('textarea', {
+          className: 'rts-textarea',
+          style: { minHeight: 180 },
+          spellCheck: false,
+          'aria-label': t('instruction.title'),
+          value: text,
+          onChange: (event) => {
+            setText(event.target.value)
+            setStatus('idle')
+            setMessage('')
+          },
+        }),
+        h(
+          'div',
+          { className: 'rts-glossary-meta' },
+          h('span', { className: 'rts-glossary-status', 'data-status': status }, statusText),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8 } },
+            h('button', { type: 'button', className: 'rts-button', disabled: status === 'saving', onClick: () => save(text) }, t('instruction.save')),
+            h(
+              'button',
+              { type: 'button', className: 'rts-button', disabled: status === 'saving' || !custom, onClick: () => save('') },
+              t('instruction.reset'),
+            ),
+          ),
+        ),
+      )
+    }
+
     function SidePanel({ state, t, disabled, onChangeOverlay }) {
       const overlay = state.overlayVisible
       return h(
@@ -700,6 +828,9 @@ window.__ModuleLoader__.load({
           ),
         ),
         h(GlossaryEditor, { t }),
+        // Only a model reads the instruction, so the editor is shown only while
+        // the chain reaches one.
+        [...(state.translationChain ?? []), ...(state.draftTranslationChain ?? [])].includes('llm') ? h(InstructionEditor, { t }) : null,
         h(
           'section',
           { className: 'rts-card rts-hints' },

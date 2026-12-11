@@ -9,6 +9,8 @@
  *      wording can still be forced onto the user's own terms.
  *   2. `buildTranslationSystemPrompt` injects the same table into the model
  *      prompt, so the model picks the right wording in the first place.
+ *      `matchGlossaryTerms` narrows that to the terms of the line at hand and
+ *      `missingGlossaryTargets` checks the answer against them.
  *
  * Format: one `source=target` pair per line. A line whose first non-space
  * character is `#` is a comment, blank lines are ignored.
@@ -34,6 +36,22 @@ function escapeRegExp(text) {
  */
 function isAsciiTerm(term) {
   return /^[\x20-\x7e]+$/.test(term)
+}
+
+/**
+ * True when `term` occurs in `text`.
+ *
+ * ASCII terms are matched on word boundaries, exactly as `applyGlossary`
+ * replaces them; every other term is a plain substring. A source line is
+ * matched case-insensitively, because speech recognition does not preserve
+ * case, while a translation is checked exactly as the table would be applied
+ * to it.
+ */
+function containsTerm(text, term, ignoreCase = false) {
+  const needle = String(term ?? '')
+  if (!needle) return false
+  if (!isAsciiTerm(needle)) return text.includes(needle)
+  return new RegExp(`(?<!${ASCII_WORD})${escapeRegExp(needle)}(?!${ASCII_WORD})`, ignoreCase ? 'i' : '').test(text)
 }
 
 /**
@@ -183,4 +201,44 @@ export function buildTranslationSystemPrompt(basePrompt, terms) {
   const list = Array.isArray(terms) ? terms : []
   if (!list.length) return basePrompt
   return `${basePrompt}\n术语对照表：${glossaryPromptJson(list)}`
+}
+
+/**
+ * The terms that occur in one line of source text.
+ *
+ * Only these go into the prompt for that line. A table of hundreds of entries
+ * drowns the instruction, and a model that has to pick from a long list picks
+ * wrong more often than one handed the two or three terms in front of it.
+ *
+ * @param {string} text
+ * @param {Array<{source: string, target: string}>} terms
+ * @returns {Array<{source: string, target: string}>}
+ */
+export function matchGlossaryTerms(text, terms) {
+  const line = String(text ?? '')
+  if (!line) return []
+  const list = Array.isArray(terms) ? terms : []
+  return list.filter((term) => containsTerm(line, term?.source, true))
+}
+
+/**
+ * The given terms whose translation a finished line does not use.
+ *
+ * A term the model left in its source language does not count: the table is
+ * forced onto the line afterwards, so it reads correctly on screen. What does
+ * count is a different wording, which nothing would correct.
+ *
+ * @param {string} translation
+ * @param {Array<{source: string, target: string}>} terms
+ * @returns {Array<{source: string, target: string}>}
+ */
+export function missingGlossaryTargets(translation, terms) {
+  const line = String(translation ?? '')
+  const list = Array.isArray(terms) ? terms : []
+  return list.filter((term) => {
+    const source = String(term?.source ?? '')
+    const target = String(term?.target ?? '')
+    if (!source || !target) return false
+    return !containsTerm(line, target) && !containsTerm(line, source)
+  })
 }
