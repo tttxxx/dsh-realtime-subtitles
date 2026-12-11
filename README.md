@@ -84,11 +84,17 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 | --- | --- | --- |
 | `bing` | Harness translator 的匿名接口 | 实测中位延迟约 0.3 秒；逐词直译，不认术语表 |
 | `google` | Harness translator 的匿名接口 | 与 Bing 同级，单次超时上限 4.5 秒 |
-| `llm` | 会话默认模型 | 按中文习惯意译，带术语表和前文；比匿名接口慢 |
+| `llm` | 面板选定的翻译模型（未选时跟随会话默认） | 按中文习惯意译，带术语表和前文；比匿名接口慢 |
 
 预设 `auto` 把两件事分开：草稿走 Bing 保住预览速度，终稿先走会话模型（失败再退到 Bing、Google），因为终稿才是留在屏幕上的那一行。`llm-bing`、`bing-llm` 是两档主备组合，草稿和终稿走同一条链。自定义链只能写在配置里，面板会显示为「自定义（配置）」。
 
 模型翻译终稿时会带上最近三行的原文和译文作为前文（只作参考，不翻译），用来保持人名、称呼和语气连贯；提示词要求意译、保留语气、专有名词用通行译名。
+
+### 翻译模型
+
+工具栏的「翻译模型」决定 `llm` 引擎用哪个模型：可以保持「跟随会话默认」，也可以从 Harness 已配置的模型里挑一个固定下来。列表按提供方分组，只列出能读文本的模型；某个提供方读不到模型（例如没配密钥）时仍会显示，并注明原因。切换立即生效，下一行就用新模型，识别进行中也可以换；换模型之前译好的句子不会拿来顶替。
+
+选择保存在 `$DSH_HOME/realtime-subtitles/llm.json`（`{"provider":"…","model":"…"}`），只影响本插件，不改会话默认模型；选回「跟随会话默认」就删除这个文件。文件里写的模型如果之后从 Harness 里移除了，插件会在启动时记一条日志，该行字幕自动落到链上后面的引擎。
 
 三种引擎都会把识别出的文本发给对应的服务（微软、谷歌或模型提供方）；音频始终只在本机处理。
 
@@ -138,7 +144,7 @@ Hollow Knight=空洞骑士
 
 ## English
 
-A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the session's default model, or a custom order set with `translationEngine`) can be switched from the panel at any time.
+A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the model, or a custom order set with `translationEngine`) can be switched from the panel at any time, and the model behind the `llm` engine can be pinned to any text model the Harness offers; without a pin it follows the session default.
 
 Install:
 

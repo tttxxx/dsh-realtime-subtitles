@@ -27,13 +27,20 @@ window.__ModuleLoader__.load({
         'field.fontSize': '字号',
         'field.position': '位置',
         'field.engine': '翻译引擎',
+        'field.llm': '翻译模型',
         'engine.auto': '智能（草稿 Bing，终稿模型优先）',
         'engine.bing': 'Bing',
         'engine.google': 'Google',
-        'engine.llm': '会话模型',
+        'engine.llm': '仅用模型',
         'engine.llm-bing': '全部用模型，失败用 Bing',
         'engine.bing-llm': 'Bing 优先，失败用模型',
         'engine.custom': '自定义（配置）',
+        'llm.follow': '跟随会话默认',
+        'llm.defaultOption': '跟随会话默认（{model}）',
+        'llm.modelOption': '{name}（{id}）',
+        'llm.unavailable': '模型服务不可用',
+        'llm.staleHost': '插件未重启，请重启实时字幕插件',
+        'llm.none': '没有可选模型',
         'overlay.on': '开',
         'overlay.off': '关',
         'source.ja': '日语',
@@ -108,13 +115,20 @@ window.__ModuleLoader__.load({
         'field.fontSize': 'Font size',
         'field.position': 'Position',
         'field.engine': 'Translation engine',
+        'field.llm': 'Translation model',
         'engine.auto': 'Smart (Bing drafts, model finals)',
         'engine.bing': 'Bing',
         'engine.google': 'Google',
-        'engine.llm': 'Session model',
+        'engine.llm': 'Model only',
         'engine.llm-bing': 'Model for every line, Bing as fallback',
         'engine.bing-llm': 'Bing first, model as fallback',
         'engine.custom': 'Custom (config)',
+        'llm.follow': 'Session default',
+        'llm.defaultOption': 'Session default ({model})',
+        'llm.modelOption': '{name} ({id})',
+        'llm.unavailable': 'Model service unavailable',
+        'llm.staleHost': 'Plugin not restarted: restart Live Subtitles',
+        'llm.none': 'No models available',
         'overlay.on': 'On',
         'overlay.off': 'Off',
         'source.ja': 'Japanese',
@@ -676,6 +690,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [connectionError, setConnectionError] = useState(null)
       const [localError, setLocalError] = useState(null)
+      const [llmOptions, setLlmOptions] = useState(null)
+      const [llmError, setLlmError] = useState(null)
 
       useEffect(() => {
         let active = true
@@ -742,6 +758,26 @@ window.__ModuleLoader__.load({
         return value
       }, [])
 
+      // The models the Harness offers rarely change while the panel is open, so
+      // one read on mount is enough; a failed read gets a manual retry.
+      const loadLlmOptions = useCallback(async () => {
+        try {
+          const response = await fetch(`${ROUTE}/llm-options`, { cache: 'no-store' })
+          // The route only exists once the plugin host has loaded this version;
+          // the panel can be newer than the host after an update.
+          if (response.status === 404) throw new Error('stale-host')
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          setLlmOptions(await response.json())
+          setLlmError(null)
+        } catch (error) {
+          setLlmError(error.message)
+        }
+      }, [])
+
+      useEffect(() => {
+        loadLlmOptions()
+      }, [loadLlmOptions])
+
       const onStart = useCallback(async () => {
         if (busy) return
         setBusy(true)
@@ -806,12 +842,53 @@ window.__ModuleLoader__.load({
         [post],
       )
 
+      // The model applies to the next line, so it stays enabled while listening.
+      const onLlmChange = useCallback(
+        async (event) => {
+          const value = event.target.value
+          setLocalError(null)
+          try {
+            if (!value) {
+              await post('/llm-config', { follow: true })
+              return
+            }
+            const [provider, model] = value.split('\u0000')
+            await post('/llm-config', { provider, model })
+          } catch (error) {
+            setLocalError(error.message)
+            // A refused choice leaves the stored one in place; the list that
+            // offered it may be stale, so read it again.
+            loadLlmOptions()
+          }
+        },
+        [loadLlmOptions, post],
+      )
+
       const phase = state?.phase || (connectionError ? 'error' : 'idle')
       const error = localError || state?.error || (!state && connectionError ? `无法连接到字幕服务（${connectionError}）` : null)
       const canStart = !busy && !state?.running && phase !== 'preparing'
       const isPreparing = phase === 'preparing'
       const isListening = state?.running || phase === 'listening'
       const engineId = state?.translationEngine || 'auto'
+      // The model only matters to a chain that reaches it.
+      const usesLlm = [...(state?.translationChain ?? []), ...(state?.draftTranslationChain ?? [])].includes('llm')
+      const llmValue = state?.llmProvider && state?.llmModel ? `${state.llmProvider}\u0000${state.llmModel}` : ''
+      const sessionModel = llmOptions?.default?.model ? `${llmOptions.default.provider} / ${llmOptions.default.model}` : ''
+      const defaultLabel = sessionModel ? t('llm.defaultOption').replace('{model}', sessionModel) : t('llm.follow')
+      const llmGroups = (llmOptions?.providers ?? []).map((provider) => ({
+        key: provider.id,
+        // A provider whose models cannot be listed stays visible with the
+        // reason: dropping it would look like a missing provider.
+        label: provider.error ? `${provider.name} — ${provider.error}` : provider.name,
+        models: provider.models.map((model) => ({
+          value: `${provider.id}\u0000${model.id}`,
+          label: model.name === model.id ? model.id : t('llm.modelOption').replace('{name}', model.name).replace('{id}', model.id),
+        })),
+      }))
+      const llmHasModels = llmGroups.some((group) => group.models.length > 0)
+      // A pin made before the catalog was read, or one whose provider vanished,
+      // still has to show as the current choice.
+      const llmUnlisted = llmValue !== '' && !llmGroups.some((group) => group.models.some((model) => model.value === llmValue))
 
       if (!state && connectionError) {
         return h(
@@ -895,6 +972,50 @@ window.__ModuleLoader__.load({
                 engineId === 'custom' ? h('option', { value: 'custom' }, t('engine.custom')) : null,
               ),
             ),
+            h(
+              'label',
+              { className: 'rts-field' },
+              h('span', { className: 'rts-label' }, t('field.llm')),
+              h(
+                'select',
+                {
+                  className: 'rts-select',
+                  style: { maxWidth: 280 },
+                  value: llmValue,
+                  title: llmValue ? llmValue.replace('\u0000', ' / ') : defaultLabel,
+                  disabled: busy || !usesLlm || !llmOptions?.available,
+                  onChange: onLlmChange,
+                },
+                llmOptions?.available
+                  ? [
+                      h('option', { key: '', value: '' }, defaultLabel),
+                      llmGroups.map((group) =>
+                        h(
+                          'optgroup',
+                          { key: group.key, label: group.label },
+                          group.models.map((model) => h('option', { key: model.value, value: model.value }, model.label)),
+                        ),
+                      ),
+                      llmUnlisted ? h('option', { key: llmValue, value: llmValue }, llmValue.replace('\u0000', ' / ')) : null,
+                      llmGroups.length === 0 && !llmHasModels
+                        ? h('option', { key: '__none__', value: '__none__', disabled: true }, t('llm.none'))
+                        : null,
+                    ]
+                  : h('option', { value: '' }, llmError === 'stale-host' ? t('llm.staleHost') : llmError ? t('llm.unavailable') : '…'),
+              ),
+            ),
+            llmError
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rts-button',
+                    style: { height: 34, padding: '0 12px', borderColor: 'var(--dsw-alias-border-l2)' },
+                    onClick: loadLlmOptions,
+                  },
+                  t('action.retry'),
+                )
+              : null,
             h('span', { className: 'rts-grow' }),
             isListening
               ? h('button', { type: 'button', className: 'rts-button danger', onClick: onStop, disabled: busy }, t('action.stop'))

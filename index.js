@@ -2,14 +2,14 @@
  * Host half of the live subtitle plugin.
  *
  * It owns the system-audio capture/recognition process, translates draft and final
- * lines through the Harness translator (with the configured native model as a
+ * lines through the Harness translator (with the pinned or session model as a
  * fallback), and exposes a small same-origin HTTP/SSE surface for the Web panel.
  * The Python engine runs faster-whisper locally: tiny windows produce live drafts,
  * while a pause produces a final line from the more accurate base model.
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, appendFileSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, appendFileSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import os from 'node:os'
@@ -34,8 +34,9 @@ const TARGET_LANGUAGE = 'zh-CN'
 // Japanese and English on short clips.
 const SOURCE_LANGUAGES = ['ja', 'en']
 // Where a subtitle line can come from. `bing` and `google` are the Harness
-// translator's anonymous routes; `llm` is the session's default model and the
-// only engine whose prompt carries the term table.
+// translator's anonymous routes; `llm` is the model the panel pinned, or the
+// session's default when none is pinned, and the only engine whose prompt
+// carries the term table.
 const TRANSLATION_ENGINES = ['bing', 'google', 'llm']
 // A preset is an ordered chain: engines are tried in turn until one returns
 // text. `auto` splits the work: drafts go to the fast route so the preview keeps
@@ -56,6 +57,11 @@ const MAX_SEGMENTS = 80
 // reads as context.
 const RECENT_FINALS = 4
 const MAX_GLOSSARY_BYTES = 64 * 1024
+// A provider or model id travels through the settings file and the panel, so it
+// must be a short plain string: no control characters that could break a line.
+const MAX_LLM_ID_LENGTH = 200
+const isLlmId = (value) =>
+  typeof value === 'string' && value.length > 0 && value.length <= MAX_LLM_ID_LENGTH && !/[\u0000-\u001f\u007f]/.test(value)
 const PYTHON_MISSING =
   '未找到可用的 Python（需要 Python 3.10+）。请安装 Python，或在插件配置中设置 pythonPath，或设置环境变量 DSH_REALTIME_PYTHON。'
 const PYTHON_PROBE =
@@ -435,6 +441,46 @@ export function apply(ctx, config = {}) {
   const glossaryPath = config.glossaryPath || path.join(dataDir, 'glossary.txt')
   let glossary = { text: '', terms: [], errors: [] }
 
+  // The translation model can be pinned apart from the session default. The
+  // panel's choice lives next to the term table, so it survives a restart
+  // without restarting the plugin and without touching the profile.
+  const llmSettingsPath = path.join(dataDir, 'llm.json')
+
+  /** The pinned model, or null when the file holds no usable choice. */
+  function readLlmSettings() {
+    let text = ''
+    try {
+      text = readFileSync(llmSettingsPath, 'utf8')
+    } catch {
+      return null
+    }
+    try {
+      const parsed = JSON.parse(text)
+      if (isLlmId(parsed?.provider) && isLlmId(parsed?.model)) {
+        return { provider: parsed.provider, model: parsed.model }
+      }
+      log(`ignored llm settings in ${llmSettingsPath}: expected {"provider":"…","model":"…"}`)
+    } catch {
+      log(`ignored llm settings in ${llmSettingsPath}: not valid JSON`)
+    }
+    return null
+  }
+
+  /** Store the pinned model, or remove the file when nothing is pinned. */
+  function writeLlmSettings(selection) {
+    mkdirSync(dataDir, { recursive: true })
+    if (!selection) {
+      if (existsSync(llmSettingsPath)) unlinkSync(llmSettingsPath)
+      return
+    }
+    // A half-written file would be read as "no choice" on the next start.
+    const temporary = `${llmSettingsPath}.tmp`
+    writeFileSync(temporary, `${JSON.stringify(selection, null, 2)}\n`, 'utf8')
+    renameSync(temporary, llmSettingsPath)
+  }
+
+  const initialLlm = readLlmSettings()
+
   // A stale config (for example the removed `auto`) must not fail the plugin,
   // but it must not pass silently either.
   if (config.sourceLanguage !== undefined && !SOURCE_LANGUAGES.includes(config.sourceLanguage)) {
@@ -456,6 +502,9 @@ export function apply(ctx, config = {}) {
     translationEngine: initialEngine.id,
     translationChain: initialEngine.chain,
     draftTranslationChain: initialEngine.draftChain,
+    // Empty strings mean "follow the session default".
+    llmProvider: initialLlm?.provider ?? '',
+    llmModel: initialLlm?.model ?? '',
     overlayVisible: config.overlay !== false,
     fontSize: clampNumber(config.fontSize, 18, 52, 30),
     position: config.position === 'top' ? 'top' : 'bottom',
@@ -644,6 +693,43 @@ export function apply(ctx, config = {}) {
       const drafts = engine.draftChain.join(' > ')
       const split = drafts === engine.chain.join(' > ') ? '' : `; drafts ${drafts}`
       log(`translation engine set to ${engine.id} (${engine.chain.join(' > ')}${split})`)
+      return json(response, 200, snapshot())
+    }
+    if (request.method === 'GET' && sub === '/llm-options') {
+      return json(response, 200, await listLlmOptions())
+    }
+    if (request.method === 'POST' && sub === '/llm-config') {
+      const body = await readJson(request)
+      // The panel offers "follow the session default" and the catalog models.
+      const follow = body.follow === true
+      let selection = null
+      if (!follow) {
+        const llm = ctx.get('llm')
+        if (!llm || typeof llm.listProviders !== 'function') throw new HttpError(503, '模型服务不可用')
+        if (!isLlmId(body.provider) || !isLlmId(body.model)) throw new HttpError(400, '请选择模型')
+        let providers = []
+        try {
+          providers = llm.listProviders() ?? []
+        } catch {
+          providers = []
+        }
+        if (!providers.some((provider) => provider.id === body.provider)) throw new HttpError(400, '不支持的模型提供方')
+        // A model outside the catalog fails at call time, so it is refused here.
+        const models = await llm.listModels(body.provider)
+        if (!(models ?? []).some((model) => model.id === body.model)) throw new HttpError(400, '不支持的模型')
+        selection = { provider: body.provider, model: body.model }
+      }
+      // Saved first: a choice that cannot be stored must not change this run.
+      try {
+        writeLlmSettings(selection)
+      } catch (error) {
+        throw new HttpError(500, `保存模型设置失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      state.llmProvider = selection?.provider ?? ''
+      state.llmModel = selection?.model ?? ''
+      // Switching mid-run is fine: every line reads the current selection.
+      scheduleState()
+      log(selection ? `translation model set to ${selection.provider}/${selection.model}` : 'translation model follows the session default')
       return json(response, 200, snapshot())
     }
     if (request.method === 'POST' && sub === '/stop') {
@@ -1258,13 +1344,67 @@ export function apply(ctx, config = {}) {
     return ''
   }
 
-  function currentModelSelection() {
+  /** The session's own default model, whatever the panel pinned. */
+  function sessionModelSelection() {
     try {
       return ctx.get('agentDefaultModel')?.currentSelection?.() ?? null
     } catch (error) {
       log(`model selection failed: ${error instanceof Error ? error.message : String(error)}`)
       return null
     }
+  }
+
+  /**
+   * The model a translation uses: the pinned one, or the session default when
+   * nothing is pinned. Read per line, so a switch applies to the next line
+   * without restarting the engine.
+   */
+  function currentModelSelection() {
+    if (state.llmProvider && state.llmModel) return { provider: state.llmProvider, model: state.llmModel }
+    return sessionModelSelection()
+  }
+
+  function pinnedModelSelection() {
+    return state.llmProvider && state.llmModel ? { provider: state.llmProvider, model: state.llmModel } : null
+  }
+
+  /**
+   * Every text model the Harness offers, grouped by provider.
+   *
+   * A provider whose catalog cannot be read is still listed, with the reason:
+   * dropping it would make a missing credential look like a missing provider.
+   */
+  async function listLlmOptions() {
+    const llm = ctx.get('llm')
+    const base = { pinned: pinnedModelSelection(), default: sessionModelSelection() }
+    if (!llm || typeof llm.listProviders !== 'function') {
+      return { available: false, providers: [], ...base }
+    }
+    let registered = []
+    try {
+      registered = llm.listProviders() ?? []
+    } catch (error) {
+      return { available: false, providers: [], error: error instanceof Error ? error.message : String(error), ...base }
+    }
+    const providers = []
+    for (const provider of registered) {
+      const entry = { id: provider.id, name: provider.name || provider.id, models: [] }
+      try {
+        const models = (await llm.listModels(provider.id)) ?? []
+        entry.models = models
+          // A model that cannot read text cannot translate a subtitle.
+          .filter((model) => !model.inputModalities || model.inputModalities.includes('text'))
+          .map((model) => ({
+            id: model.id,
+            name: model.name || model.id,
+            ...(model.description ? { description: model.description } : {}),
+          }))
+      } catch (error) {
+        entry.error = error instanceof Error ? error.message : String(error)
+      }
+      providers.push(entry)
+    }
+    return { available: true, providers, ...base }
   }
 
   /** One engine's attempt at a line; an empty string means "ask the next one". */
@@ -1507,6 +1647,19 @@ export function apply(ctx, config = {}) {
       }, 800)
     }
   }, 'realtime-subtitles: shutdown')
+
+  // A pinned model can disappear (provider removed, credential gone). Say so
+  // once at startup instead of failing every line in silence.
+  if (initialLlm) {
+    listLlmOptions()
+      .then((options) => {
+        const provider = options.providers.find((entry) => entry.id === initialLlm.provider)
+        if (!provider || !provider.models.some((model) => model.id === initialLlm.model)) {
+          log(`pinned translation model ${initialLlm.provider}/${initialLlm.model} is not offered; lines fall back to the next engine`)
+        }
+      })
+      .catch(() => {})
+  }
 
   log(`ready (engine=${ENGINE})`)
 }

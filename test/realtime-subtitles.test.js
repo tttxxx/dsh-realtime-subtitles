@@ -89,7 +89,7 @@ if (mode === 'crash') {
 }
 `
 
-async function createHarness({ config = {}, services = {}, mode = 'happy' } = {}) {
+async function createHarness({ config = {}, services = {}, mode = 'happy', prepare } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'realtime-subtitles-test-'))
   const enginePath = path.join(dir, 'fake-engine')
   fs.writeFileSync(enginePath, FAKE_ENGINE)
@@ -98,10 +98,14 @@ async function createHarness({ config = {}, services = {}, mode = 'happy' } = {}
   const pluginLog = path.join(dir, 'DSHRealtimeSubtitles', 'plugin.log')
 
   const previous = {
+    DSH_HOME: process.env.DSH_HOME,
     LOCALAPPDATA: process.env.LOCALAPPDATA,
     FAKE_ENGINE_MODE: process.env.FAKE_ENGINE_MODE,
     FAKE_ENGINE_LOG: process.env.FAKE_ENGINE_LOG,
   }
+  // The pinned translation model lives under DSH_HOME, so a test never reads
+  // or writes the real one under ~/.dsh.
+  process.env.DSH_HOME = dir
   process.env.LOCALAPPDATA = dir
   process.env.FAKE_ENGINE_MODE = mode
   process.env.FAKE_ENGINE_LOG = engineLog
@@ -123,6 +127,7 @@ async function createHarness({ config = {}, services = {}, mode = 'happy' } = {}
   }
   // The term table lives in the temporary directory too, so a test never reads
   // or writes the real one under ~/.dsh.
+  if (prepare) prepare(dir)
   apply(ctx, { pythonPath: enginePath, glossaryPath: path.join(dir, 'glossary.txt'), ...config })
 
   const server = http.createServer((request, response) => route.handler(request, response))
@@ -730,6 +735,155 @@ test('a line translated by one engine is not served to another', { skip: SKIP },
     second.segments.map((segment) => segment.translation),
     ['谷歌译文', '谷歌译文'],
   )
+})
+
+const stubModelService = (streamCalls, text = '模型译文') => {
+  const base = stubLlm(streamCalls, text)
+  return {
+    ...base,
+    llm: {
+      ...base.llm,
+      listProviders: () => [{ id: 'fake', name: 'Fake' }],
+      listModels: async () => [
+        { provider: 'fake', id: 'fake-model', name: 'Fake model' },
+        { provider: 'fake', id: 'pinned-model', name: 'Pinned model' },
+      ],
+    },
+  }
+}
+
+const settingsPathOf = (harness) => path.join(harness.dir, 'realtime-subtitles', 'llm.json')
+
+const writeSettings = (dir, content) => {
+  fs.mkdirSync(path.join(dir, 'realtime-subtitles'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'realtime-subtitles', 'llm.json'), content)
+}
+
+test('GET /llm-options lists what can translate and says why a provider has none', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    services: {
+      llm: {
+        listProviders: () => [{ id: 'fake', name: 'Fake' }, { id: 'other', name: 'Other' }],
+        listModels: async (provider) => {
+          if (provider === 'other') throw new Error('missing credential')
+          return [
+            { provider: 'fake', id: 'fast', name: 'Fast', inputModalities: ['text'] },
+            // A model that cannot read text cannot translate a subtitle.
+            { provider: 'fake', id: 'painter', name: 'Painter', inputModalities: ['image'] },
+            { provider: 'fake', id: 'unknown', name: 'Unknown' },
+          ]
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fast' }) },
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const options = (await harness.request('GET', '/llm-options')).body
+  assert.equal(options.available, true)
+  assert.deepEqual(options.default, { provider: 'fake', model: 'fast' })
+  assert.equal(options.pinned, null)
+  assert.deepEqual(options.providers, [
+    { id: 'fake', name: 'Fake', models: [{ id: 'fast', name: 'Fast' }, { id: 'unknown', name: 'Unknown' }] },
+    { id: 'other', name: 'Other', models: [], error: 'missing credential' },
+  ])
+})
+
+test('GET /llm-options reports a missing model service instead of failing', { skip: SKIP }, async (t) => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+
+  const options = (await harness.request('GET', '/llm-options')).body
+  assert.deepEqual(options, { available: false, providers: [], pinned: null, default: null })
+})
+
+test('POST /llm-config pins the model, uses it for the next line and stores it', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({ services: stubModelService(streamCalls) })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.equal(initial.llmProvider, '')
+  assert.equal(initial.llmModel, '')
+  assert.equal(fs.existsSync(settingsPathOf(harness)), false)
+
+  const pinned = await harness.request('POST', '/llm-config', { provider: 'fake', model: 'pinned-model' })
+  assert.equal(pinned.status, 200)
+  assert.equal(pinned.body.llmProvider, 'fake')
+  assert.equal(pinned.body.llmModel, 'pinned-model')
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPathOf(harness), 'utf8')), { provider: 'fake', model: 'pinned-model' })
+  assert.match(harness.pluginLogText(), /translation model set to fake\/pinned-model/)
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await translatedState(harness, 'both segments to be translated')
+  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].provider, 'fake')
+  assert.equal(streamCalls[0].model, 'pinned-model')
+
+  const followed = await harness.request('POST', '/llm-config', { follow: true })
+  assert.equal(followed.status, 200)
+  assert.equal(followed.body.llmProvider, '')
+  assert.equal(followed.body.llmModel, '')
+  assert.equal(fs.existsSync(settingsPathOf(harness)), false)
+})
+
+test('a stored model is read at startup and warned about when it is gone', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    prepare: (dir) => writeSettings(dir, '{"provider":"fake","model":"saved-model"}\n'),
+    services: stubModelService([]),
+  })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.equal(initial.llmProvider, 'fake')
+  assert.equal(initial.llmModel, 'saved-model')
+  const options = (await harness.request('GET', '/llm-options')).body
+  assert.deepEqual(options.pinned, { provider: 'fake', model: 'saved-model' })
+  // The catalog no longer offers it, so every line would fall through in silence.
+  await waitFor(() => /pinned translation model fake\/saved-model is not offered/.test(harness.pluginLogText()), 'the warning')
+})
+
+test('a broken settings file is ignored and reported', { skip: SKIP }, async (t) => {
+  for (const [content, expected] of [
+    ['{"provider":"fake"', /not valid JSON/],
+    ['{"provider":"fake"}', /expected/],
+  ]) {
+    const harness = await createHarness({ prepare: (dir) => writeSettings(dir, content), services: stubModelService([]) })
+    const initial = await harness.state()
+    assert.equal(initial.llmProvider, '')
+    assert.equal(initial.llmModel, '')
+    assert.match(harness.pluginLogText(), expected)
+    await harness.dispose()
+  }
+})
+
+test('POST /llm-config refuses what the catalog does not offer', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ services: stubModelService([]) })
+  t.after(() => harness.dispose())
+
+  for (const [body, error] of [
+    [{ provider: 'nope', model: 'pinned-model' }, '不支持的模型提供方'],
+    [{ provider: 'fake', model: 'nope' }, '不支持的模型'],
+    [{ provider: 'fake' }, '请选择模型'],
+    [{ model: 'pinned-model' }, '请选择模型'],
+    // A newline would break the settings file and the log line.
+    [{ provider: 'fake', model: 'pinned\nmodel' }, '请选择模型'],
+    [{}, '请选择模型'],
+  ]) {
+    const response = await harness.request('POST', '/llm-config', body)
+    assert.equal(response.status, 400)
+    assert.equal(response.body.error, error)
+  }
+  const state = await harness.state()
+  assert.equal(state.llmProvider, '')
+  assert.equal(state.llmModel, '')
+  assert.equal(fs.existsSync(settingsPathOf(harness)), false)
+
+  const bare = await createHarness()
+  const unavailable = await bare.request('POST', '/llm-config', { provider: 'fake', model: 'pinned-model' })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.body.error, '模型服务不可用')
+  await bare.dispose()
 })
 
 test('the macOS helpers are built and reachable', async (t) => {
