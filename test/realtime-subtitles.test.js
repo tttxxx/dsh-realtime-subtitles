@@ -507,13 +507,13 @@ test('POST /start validates the language and keeps the current overlay choice', 
   assert.equal(overlay.visible, false)
 })
 
-test('a stale auto config falls back to Japanese and says so', { skip: SKIP }, async (t) => {
+test('a stale auto config falls back to English and says so', { skip: SKIP }, async (t) => {
   const harness = await createHarness({ config: { sourceLanguage: 'auto' } })
   t.after(() => harness.dispose())
 
   const state = await harness.state()
-  assert.equal(state.sourceLanguage, 'ja')
-  assert.match(harness.pluginLogText(), /unsupported sourceLanguage "auto"; using ja/)
+  assert.equal(state.sourceLanguage, 'en')
+  assert.match(harness.pluginLogText(), /unsupported sourceLanguage "auto"; using en/)
 })
 
 test('switching the language needs a stop first', { skip: SKIP }, async (t) => {

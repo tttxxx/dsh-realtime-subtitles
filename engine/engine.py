@@ -1216,7 +1216,7 @@ class Engine:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--lang", default="ja", choices=["ja", "en"])
+    parser.add_argument("--lang", default="en", choices=["ja", "en"])
     parser.add_argument("--device", default="")
     parser.add_argument("--font-size", type=int, default=30)
     parser.add_argument("--opacity", type=float, default=0.9)

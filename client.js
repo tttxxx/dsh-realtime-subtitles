@@ -784,7 +784,7 @@ window.__ModuleLoader__.load({
         setLocalError(null)
         try {
           await post('/start', {
-            sourceLanguage: state?.sourceLanguage || 'ja',
+            sourceLanguage: state?.sourceLanguage || 'en',
             overlayVisible: state?.overlayVisible !== false,
             fontSize: state?.fontSize || 30,
             position: state?.position || 'bottom',
@@ -938,7 +938,7 @@ window.__ModuleLoader__.load({
                 'select',
                 {
                   className: 'rts-select',
-                  value: state?.sourceLanguage || 'ja',
+                  value: state?.sourceLanguage || 'en',
                   disabled: busy || isPreparing || isListening,
                   onChange: onSourceChange,
                 },

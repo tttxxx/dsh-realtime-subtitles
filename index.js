@@ -366,9 +366,9 @@ function cleanTranscript(raw, language) {
   return text.trim()
 }
 
-/** Map any configured value onto a supported source language (default: Japanese). */
+/** Map any configured value onto a supported source language (default: English). */
 function normalizeSourceLanguage(value) {
-  return SOURCE_LANGUAGES.includes(value) ? value : 'ja'
+  return SOURCE_LANGUAGES.includes(value) ? value : 'en'
 }
 
 /**
@@ -484,7 +484,7 @@ export function apply(ctx, config = {}) {
   // A stale config (for example the removed `auto`) must not fail the plugin,
   // but it must not pass silently either.
   if (config.sourceLanguage !== undefined && !SOURCE_LANGUAGES.includes(config.sourceLanguage)) {
-    log(`unsupported sourceLanguage ${JSON.stringify(config.sourceLanguage)}; using ja`)
+    log(`unsupported sourceLanguage ${JSON.stringify(config.sourceLanguage)}; using en`)
   }
   const configuredEngine = resolveTranslationChain(config.translationEngine)
   if (config.translationEngine !== undefined && !configuredEngine) {

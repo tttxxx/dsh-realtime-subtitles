@@ -7,5 +7,5 @@
     - id: realtime-subtitles
       name: 'dsh-realtime-subtitles'
       config:
-        sourceLanguage: ja
+        sourceLanguage: en
         overlay: true

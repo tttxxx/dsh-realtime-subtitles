@@ -66,7 +66,7 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `sourceLanguage` | `ja` | 视频语言：`ja` / `en`（手动选择，不做自动检测） |
+| `sourceLanguage` | `en` | 视频语言：`ja` / `en`（手动选择，不做自动检测） |
 | `translationEngine` | `auto` | 翻译引擎：`auto`（草稿 Bing、终稿模型优先）/ `bing` / `google` / `llm` / `llm-bing` / `bing-llm`，或引擎 id 数组（自定义链，如 `["google", "llm"]`）；面板工具栏可随时切换 |
 | `overlay` | `true` | 是否显示桌面悬浮字幕 |
 | `fontSize` | `30` | 悬浮字幕字号（18–52） |
