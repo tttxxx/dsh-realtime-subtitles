@@ -6,7 +6,7 @@
 
 ## 安装
 
-要求：Windows 10/11、DeepSeek Harness（含 `speech-to-text` 实验性语音识别与翻译能力）、Python 3.10+，以及已安装 Git（插件安装过程会通过 git 解析 GitHub 依赖）。
+要求：Windows 10/11、DeepSeek Harness（含 `translator` 实验性翻译服务；未挂载时回退到当前会话的默认模型）、Python 3.10+，以及已安装 Git（插件安装过程会通过 git 解析 GitHub 依赖）。
 
 ### 方式一：插件市场（推荐）
 
@@ -21,8 +21,10 @@ Oreo0614/dsh-realtime-subtitles
 ### 方式二：命令行
 
 ```bash
-dsh plugin add github:Oreo0614/dsh-realtime-subtitles
+dsh plugin --profile desktop add github:Oreo0614/dsh-realtime-subtitles
 ```
+
+`--profile` 是必填项，必须写在 `plugin` 之后、`add` 之前（`plugin` 之后的其余参数会原样转给 pnpm）。profile 名换成你实际使用的那个，可用 `ls "$DSH_HOME/profiles"` 查看（常见有 `desktop`、`web`、`tui`）；本插件带 Web 面板，请装进你启动 GUI 所用的 profile。
 
 安装完成后重启 DeepSeek Harness，左侧栏会出现「实时字幕」入口。
 
@@ -39,9 +41,56 @@ dsh plugin add github:Oreo0614/dsh-realtime-subtitles
 ## 依赖
 
 - Python 3.10+，以及 `soundcard`、`numpy`、`faster-whisper==1.2.1`、`ctranslate2==4.5.0`；首次启动会尝试自动安装缺失组件。
+- Python 解释器按以下顺序查找：插件配置 `pythonPath` → 环境变量 `DSH_REALTIME_PYTHON` → 插件自带的虚拟环境 `$DSH_HOME/realtime-subtitles/venv` → Windows 常见安装位置（Anaconda、Python 3.11/3.12）→ `PATH` 中的 `python` / `python3`。都找不到时面板会给出提示并停止启动。
+- Homebrew / Debian 等受 PEP 668 保护的 Python 禁止直接 `pip install`：插件会自动在 `$DSH_HOME/realtime-subtitles/venv` 建一个独立虚拟环境、把识别组件装进去，并把引擎切到那个解释器——不需要手工操作，也不会往系统 Python 里写东西。
+- `ctranslate2==4.5.0` 只发布 CPython 3.8–3.12 的 wheel：自动建环境时依次挑 3.12 / 3.11 / 3.10 / 3.9 / 3.8；系统里只剩 3.13+ 时，面板会提示先装 Python 3.11 或 3.12（也可以自己建好 venv 再把 `bin/python` 填进 `pythonPath`）。
+- pip 直连 PyPI 太慢或被代理挡住时，安装会自动改用清华镜像重试一次。
 - 本地识别模型来自 `Systran/faster-whisper-tiny` 与 `Systran/faster-whisper-base`，通过 HF-Mirror 下载到 `$DSH_HOME/realtime-subtitles/faster-whisper/`。
 - Windows 上会为子进程设置 `KMP_DUPLICATE_LIB_OK=TRUE`，以兼容 Anaconda 的 MKL 与 ctranslate2 的 OpenMP 运行时。
-- 翻译使用 Harness 自带的翻译服务（`@deepseek-ai/dsh-experimental-translator`，默认 Bing）。
+- 翻译使用 Harness 自带的翻译服务（`@deepseek-ai/dsh-experimental-translator`，默认 Bing）；服务未挂载时回退到当前会话的默认模型。
+
+### macOS
+
+macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统输出，所以这里换成了两个随插件附带的 Swift 小工具：
+
+- `engine/mac-tap.swift`：用 CoreAudio 的 process tap 抓系统输出（48 kHz、单声道），系统音照常外放，不会把人声静音。抓到的音频在引擎里用 PyAV 降采样到识别需要的 16 kHz。
+- `engine/mac-overlay.swift`：AppKit 写的原生悬浮层，透明圆角卡片、置顶、鼠标穿透，比 Tk 悬浮窗更贴合 macOS。
+
+插件在启动时用 `xcrun swiftc` 把这两个文件编译到 `engine/.build/`，编译产物会被缓存复用；需要本机装有 Xcode 命令行工具（`xcode-select --install`）。编译失败时会退回到非 macOS 路径：Windows/Linux 仍用 `soundcard` + Tk 悬浮窗，macOS 则会明确报错而不是静默地没有声音。
+
+首次运行时 macOS 可能弹出「麦克风」权限询问，允许即可——这是 process tap 读取音频所需的系统授权。
+
+## 配置
+
+插件配置项（`cordis.patch.yml` 中 `realtime-subtitles` 的 `config`，或通过插件设置修改）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `sourceLanguage` | `ja` | 视频语言：`ja` / `en`（手动选择，不做自动检测） |
+| `overlay` | `true` | 是否显示桌面悬浮字幕 |
+| `fontSize` | `30` | 悬浮字幕字号（18–52） |
+| `position` | `bottom` | 悬浮字幕位置：`top` / `bottom` |
+| `pythonPath` | 自动探测 | 指定 Python 解释器路径（也可设环境变量 `DSH_REALTIME_PYTHON`）；留空时插件会优先用自己创建的虚拟环境 |
+| `asrDevice` | `cpu` | 识别设备：`cpu`（int8）或 `cuda`（float16） |
+| `device` | 系统默认 | 音频采集设备名，透传给引擎的 `--device` |
+| `glossaryPath` | `$DSH_HOME/realtime-subtitles/glossary.txt` | 术语表文件路径，可在设置页编辑 |
+
+## 术语表（Glossary）
+
+术语表把「一定要这样译」的词固定下来，在右侧面板的「术语表」里逐行填写，一行一条：
+
+```
+# 注释
+Hollow Knight=空洞骑士
+猫=猫咪
+```
+
+它在两个地方生效：
+
+- **输出侧强制替换**：译文出来后再套一遍术语表，机器翻错了也能改成你的写法。长词优先（`Hollow Knight` 赢过 `Hollow`），ASCII 词只在单词边界命中（`AI` 不会命中 `AIGC`），中文与日文按普通子串匹配；整张表一次扫过，两个词不会互相接力，译名里包含原词的（`猫` → `猫咪`）也不会越改越长。
+- **翻译提示词注入**：同一张表以 JSON 追加到模型提示词后面，模型第一次就按你的术语译。
+
+语法有误的行会被标出行号并拒绝保存，磁盘上原有的术语表继续生效。表存在 `glossaryPath`（默认 `$DSH_HOME/realtime-subtitles/glossary.txt`），也可以离线编辑，或者用 `python3 engine/glossary.py <文件>` 检查一遍。
 
 ## 低延迟设计
 
@@ -54,29 +103,33 @@ dsh plugin add github:Oreo0614/dsh-realtime-subtitles
 
 ## 实现
 
-- `engine/engine.py`：WASAPI loopback 采集（`soundcard`）、WebRTC VAD 分段、faster-whisper tiny/base 识别、Tk 置顶穿透字幕层。
+- `engine/engine.py`：采集（Windows/Linux 用 WASAPI loopback，macOS 用 CoreAudio tap）、WebRTC VAD 分段、faster-whisper tiny/base 识别、Tk 置顶穿透字幕层（macOS 换成 AppKit 原生悬浮层）。
+- `engine/mac-tap.swift` / `engine/mac-overlay.swift`：macOS 的系统输出采集与原生悬浮层，启动时用 `xcrun swiftc` 编译到 `engine/.build/`。
+- `engine/glossary.py`：术语表规则（解析 + 强制替换），悬浮层用它把术语写进译文。
 - `index.js`：Host 插件。启动/停止 Python 引擎，调用 Harness `translator` 翻译草稿和最终稿，通过同源 HTTP + SSE 向 Web 面板推送状态。
-- `client.js`：左侧栏图标、主面板页面、实时字幕流和悬浮层设置。
-- `cordis.patch.yml`：挂载匿名翻译服务，以及插件兼容的本地语音识别运行时。
+- `glossary.js`：与 `engine/glossary.py` 同一套规则的 JavaScript 实现，Web 面板用它改写译文；两侧共用 `test/fixtures/glossary-cases.json`，规则跑偏就会有测试失败。
+- `client.js`：左侧栏图标、主面板页面、实时字幕流、悬浮层设置和术语表编辑框。
+- `cordis.patch.yml`：挂载插件使用的匿名翻译服务（`@deepseek-ai/dsh-experimental-translator`）与插件自身。
 
 ## 说明与限制
 
-- 目前针对日语和英语优化，目标是简体中文字幕；也支持「自动检测」。
+- 目前针对日语和英语优化，目标是简体中文字幕；源语言在面板或插件配置里手动选择，不做自动检测，识别期间切换需要先停止再重新开始。
 - 草稿可能包含少量识别误差，停顿后的最终句会纠正；快速对白中请以最终句为准。
 - 如果播放器使用 WASAPI 独占模式，系统回环可能采集不到声音，请改为共享模式输出。
-- 仅支持 Windows（依赖 WASAPI loopback 与 Tk 悬浮窗）；识别在 CPU 上运行，低配机器上延迟会上升。
+- 支持 Windows 与 macOS：Windows 走 WASAPI loopback + Tk 悬浮窗，macOS 走 CoreAudio process tap + AppKit 原生悬浮窗（需要 Xcode 命令行工具）。
+- 识别在 CPU 上运行，低配机器上延迟会上升。
 
 ## English
 
-A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay.
+A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay.
 
 Install:
 
 ```bash
-dsh plugin add github:Oreo0614/dsh-realtime-subtitles
+dsh plugin --profile desktop add github:Oreo0614/dsh-realtime-subtitles
 ```
 
-or add `Oreo0614/dsh-realtime-subtitles` as a GitHub source in the DSH plugin market. Requires Windows, Python 3.10+, and a DeepSeek Harness build that ships the `speech-to-text` and `translator` capabilities.
+or add `Oreo0614/dsh-realtime-subtitles` as a GitHub source in the DSH plugin market. `--profile` is required and must come right after `plugin` (everything after it is forwarded to pnpm); use the profile you boot the GUI with (`ls "$DSH_HOME/profiles"`, e.g. `desktop`, `web`, `tui`). Requires Windows or macOS, Python 3.10+, and a DeepSeek Harness build that ships the `translator` capability (translations fall back to the session's default model when it is not mounted). On macOS the plugin compiles two small Swift helpers on first start, so the Xcode command line tools have to be installed (`xcode-select --install`).
 
 ## License
 

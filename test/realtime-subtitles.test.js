@@ -1,0 +1,552 @@
+/**
+ * Regression tests for the host half of the plugin.
+ *
+ * `index.js` only imports Node builtins, so it can be mounted against a real HTTP
+ * server with a stub `ctx` and a fake engine process: no Python, no audio device
+ * and no Harness runtime are required. The fake engine speaks the same
+ * line-delimited JSON protocol as `engine/engine.py`.
+ *
+ * Run with `npm test` (or `node --test test/realtime-subtitles.test.js`).
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { apply, assertStreamFinished, describePipFailure, ensureMacHelpers, hasCtranslateWheels, isExternallyManaged, pythonCandidates, resolveExecutable, venvPythonPath } from '../index.js'
+
+const SKIP = process.platform === 'win32' ? 'the fake engine relies on a shebang' : false
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitFor(predicate, label, timeout = 8000) {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    const value = await predicate()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await sleep(25)
+  }
+}
+
+function restoreEnv(key, value) {
+  if (value === undefined) delete process.env[key]
+  else process.env[key] = value
+}
+
+/**
+ * A stand-in for `engine/engine.py`. It answers the `-c` dependency probe with
+ * `ok`, then emits a ready/level/speech/draft/final sequence and records every
+ * command the host writes to its stdin.
+ */
+const FAKE_ENGINE = `#!${process.execPath}
+const fs = require('node:fs')
+const argv = process.argv.slice(2)
+if (argv.includes('-c')) {
+  process.stdout.write('ok\\n')
+  process.exit(0)
+}
+const mode = process.env.FAKE_ENGINE_MODE || 'happy'
+const logFile = process.env.FAKE_ENGINE_LOG
+const emit = (event) => process.stdout.write(JSON.stringify(event) + '\\n')
+let buffer = ''
+process.stdin.on('data', (chunk) => {
+  buffer += chunk.toString('utf8')
+  for (let index = buffer.indexOf('\\n'); index >= 0; index = buffer.indexOf('\\n')) {
+    const line = buffer.slice(0, index).trim()
+    buffer = buffer.slice(index + 1)
+    if (!line) continue
+    if (logFile) {
+      try {
+        fs.appendFileSync(logFile, line + '\\n')
+      } catch {
+        // the host may already have removed the temporary directory
+      }
+    }
+    let command
+    try {
+      command = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (command.cmd === 'quit') process.exit(0)
+  }
+})
+process.stdin.resume()
+emit({ type: 'ready', device: 'fake-device', vad: 'webrtc', python: 'fake-python', asrDevice: 'cpu', asr: 'faster-whisper' })
+emit({ type: 'level', level: 0.42 })
+emit({ type: 'speech', speaking: true })
+if (mode === 'crash') {
+  setTimeout(() => process.exit(1), 120)
+} else {
+  setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: 'こんにちは', final: false, language: 'ja', asrMs: 5 }), 20)
+  setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: 'こんにちは世界', final: true, language: 'ja', durationMs: 900, asrMs: 9 }), 40)
+  setTimeout(() => emit({ type: 'transcript', segmentId: 2, text: 'こんにちは世界', final: true, language: 'ja', durationMs: 800, asrMs: 9 }), 60)
+}
+`
+
+async function createHarness({ config = {}, services = {}, mode = 'happy' } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'realtime-subtitles-test-'))
+  const enginePath = path.join(dir, 'fake-engine')
+  fs.writeFileSync(enginePath, FAKE_ENGINE)
+  fs.chmodSync(enginePath, 0o755)
+  const engineLog = path.join(dir, 'engine-commands.log')
+  const pluginLog = path.join(dir, 'DSHRealtimeSubtitles', 'plugin.log')
+
+  const previous = {
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    FAKE_ENGINE_MODE: process.env.FAKE_ENGINE_MODE,
+    FAKE_ENGINE_LOG: process.env.FAKE_ENGINE_LOG,
+  }
+  process.env.LOCALAPPDATA = dir
+  process.env.FAKE_ENGINE_MODE = mode
+  process.env.FAKE_ENGINE_LOG = engineLog
+
+  const disposers = []
+  let route = null
+  const ctx = {
+    get: (name) => services[name],
+    effect: (fn) => {
+      disposers.push(fn)
+      return () => {}
+    },
+    webServer: {
+      register: (spec) => {
+        route = spec
+        return () => {}
+      },
+    },
+  }
+  // The term table lives in the temporary directory too, so a test never reads
+  // or writes the real one under ~/.dsh.
+  apply(ctx, { pythonPath: enginePath, glossaryPath: path.join(dir, 'glossary.txt'), ...config })
+
+  const server = http.createServer((request, response) => route.handler(request, response))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}${route.path}`
+
+  const request = async (method, sub, body) => {
+    const response = await fetch(base + sub, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const text = await response.text()
+    return { status: response.status, body: text ? JSON.parse(text) : null }
+  }
+  const state = async () => (await request('GET', '/state')).body
+  const engineCommands = () =>
+    fs.existsSync(engineLog)
+      ? fs
+          .readFileSync(engineLog, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : []
+  const pluginLogText = () => (fs.existsSync(pluginLog) ? fs.readFileSync(pluginLog, 'utf8') : '')
+  const dispose = async () => {
+    // Stop the engine first: the plugin's own disposer only asks it to quit and
+    // kills it 800 ms later, which would race with removing the fake's log file.
+    try {
+      const current = await request('GET', '/state')
+      if (current.body?.running) await request('POST', '/stop')
+    } catch {
+      // the server may already be gone
+    }
+    for (const fn of disposers) {
+      try {
+        fn()
+      } catch {
+        // ignore
+      }
+    }
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+    for (const [key, value] of Object.entries(previous)) restoreEnv(key, value)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  return { request, state, engineCommands, pluginLogText, dir, dispose }
+}
+
+const stubTranslator = (translate) => ({ resolve: (spec) => spec, translate })
+
+test('assertStreamFinished accepts only a normal stop', () => {
+  assert.doesNotThrow(() => assertStreamFinished({ type: 'text-delta', text: 'x' }))
+  assert.doesNotThrow(() => assertStreamFinished(undefined))
+  assert.doesNotThrow(() => assertStreamFinished({ type: 'finish', reason: { kind: 'stop' } }))
+  assert.throws(
+    () => assertStreamFinished({ type: 'finish', reason: { kind: 'error', failure: { message: 'upstream exploded' } } }),
+    /upstream exploded/,
+  )
+  assert.throws(() => assertStreamFinished({ type: 'finish', reason: { kind: 'max-tokens' } }), /max-tokens/)
+  assert.throws(() => assertStreamFinished({ type: 'finish' }), /unknown/)
+  // A finish chunk carrying a legacy top-level `kind` must not be trusted.
+  assert.throws(() => assertStreamFinished({ type: 'finish', kind: 'error' }), /unknown/)
+})
+
+test('resolveExecutable finds bare command names on PATH', { skip: SKIP }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'realtime-subtitles-path-'))
+  const previousPath = process.env.PATH
+  try {
+    const binary = path.join(dir, 'python3')
+    fs.writeFileSync(binary, '#!/bin/sh\nexit 0\n')
+    fs.chmodSync(binary, 0o755)
+    process.env.PATH = dir
+    assert.equal(resolveExecutable('python3'), binary)
+    assert.equal(resolveExecutable('python'), null)
+    assert.equal(resolveExecutable(binary), binary)
+    assert.equal(resolveExecutable(path.join(dir, 'missing')), null)
+    assert.equal(resolveExecutable(''), null)
+  } finally {
+    restoreEnv('PATH', previousPath)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('describePipFailure explains PEP 668 and keeps the pip error line', () => {
+  const pep668 = [
+    'ERROR: Exception:',
+    'error: externally-managed-environment',
+    '× This environment is externally managed',
+    '╰─> To install Python packages system-wide, try brew install xyz',
+    "    If you disable this error, we STRONGLY recommend that you additionally pass the '--user' flag.",
+  ].join('\n')
+  const message = describePipFailure(pep668, '/opt/homebrew/bin/python3')
+  assert.match(message, /PEP 668/)
+  assert.match(message, /-m venv/)
+  assert.match(message, /faster-whisper==1\.2\.1/)
+  assert.match(message, /DSH_REALTIME_PYTHON/)
+
+  const ordinary = describePipFailure(
+    'WARNING: retrying\nERROR: Could not find a version that satisfies the requirement soundcard',
+    'python3',
+  )
+  assert.equal(
+    ordinary,
+    '无法安装语音识别组件：ERROR: Could not find a version that satisfies the requirement soundcard',
+  )
+
+  assert.equal(describePipFailure('', 'python3'), '无法安装语音识别组件：未知错误')
+})
+
+test('isExternallyManaged recognises the PEP 668 refusal', () => {
+  assert.equal(isExternallyManaged('error: externally-managed-environment'), true)
+  assert.equal(isExternallyManaged('This environment is externally managed'), true)
+  assert.equal(isExternallyManaged('PEP 668: externally managed'), true)
+  assert.equal(isExternallyManaged('ERROR: Could not find a version that satisfies the requirement soundcard'), false)
+  assert.equal(isExternallyManaged(''), false)
+})
+
+test('hasCtranslateWheels knows which CPython versions have a ctranslate2 4.5.0 wheel', () => {
+  assert.equal(hasCtranslateWheels('3.8'), true)
+  assert.equal(hasCtranslateWheels('3.11'), true)
+  assert.equal(hasCtranslateWheels('3.12'), true)
+  // ctranslate2 4.5.0 has no wheel for these: they would build from source.
+  assert.equal(hasCtranslateWheels('3.13'), false)
+  assert.equal(hasCtranslateWheels('3.15'), false)
+  assert.equal(hasCtranslateWheels('2.7'), false)
+  assert.equal(hasCtranslateWheels(''), false)
+})
+
+test('pythonCandidates puts the private virtual environment ahead of the system Python', () => {
+  const home = path.join(os.tmpdir(), 'dsh-home-candidates')
+  const venv = path.join(home, 'realtime-subtitles', 'venv')
+  const candidates = pythonCandidates({
+    pythonPath: '/custom/python',
+    env: { DSH_REALTIME_PYTHON: '/env/python' },
+    home,
+    platform: 'linux',
+  })
+  assert.equal(candidates[0], '/custom/python')
+  assert.equal(candidates[1], '/env/python')
+  assert.equal(candidates[2], venvPythonPath(venv))
+  // The protected system interpreter must never outrank the plugin's own
+  // environment, otherwise every start would hit PEP 668 again.
+  assert.ok(candidates.indexOf(venvPythonPath(venv)) < candidates.indexOf('/opt/homebrew/bin/python3'))
+  assert.ok(candidates.includes('/usr/bin/python3'))
+
+  const withoutOverrides = pythonCandidates({ env: {}, home, platform: 'linux' })
+  assert.equal(withoutOverrides[0], venvPythonPath(venv))
+})
+
+test('a final transcript is translated and pushed to the overlay', { skip: SKIP }, async (t) => {
+  const requested = []
+  const specs = []
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async (spec) => {
+        requested.push(spec.text)
+        specs.push(spec)
+        return '你好世界'
+      }),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const started = await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  assert.equal(started.status, 200)
+
+  const state = await waitFor(async () => {
+    const current = await harness.state()
+    return current.segments.length === 2 && current.segments.every((segment) => segment.status === 'done')
+      ? current
+      : null
+  }, 'both segments to be translated')
+
+  assert.equal(state.running, true)
+  assert.equal(state.phase, 'listening')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好世界', '你好世界'],
+  )
+  // The second final repeats the first one's text, so it must come from the cache.
+  assert.deepEqual(requested, ['こんにちは', 'こんにちは世界'])
+  // The chosen language is always sent to the translator; nothing is detected.
+  assert.ok(specs.length > 0)
+  for (const spec of specs) {
+    assert.equal(spec.sourceLanguage, 'ja')
+    assert.equal(spec.targetLanguage, 'zh-CN')
+  }
+
+  const finals = harness.engineCommands().filter((command) => command.cmd === 'subtitle' && !command.partial)
+  assert.equal(finals.length, 2)
+  assert.equal(finals[0].translation, '你好世界')
+  assert.equal(finals[0].source, 'こんにちは世界')
+
+  const stopped = await harness.request('POST', '/stop')
+  assert.equal(stopped.status, 200)
+  assert.equal(stopped.body.running, false)
+  assert.equal(stopped.body.phase, 'idle')
+})
+
+test('a failed LLM stream is never shown or cached', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({
+    services: {
+      llm: {
+        stream: (options) => {
+          streamCalls.push(options)
+          return (async function* () {
+            yield { type: 'text-delta', text: '半句译文' }
+            yield { type: 'finish', reason: { kind: 'error', failure: { message: 'upstream exploded' } } }
+          })()
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
+    },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await waitFor(async () => {
+    const current = await harness.state()
+    return current.segments.length === 2 && current.segments.every((segment) => segment.status !== 'translating')
+      ? current
+      : null
+  }, 'both segments to settle')
+
+  for (const segment of state.segments) {
+    assert.equal(segment.status, 'source')
+    assert.equal(segment.translation, 'こんにちは世界')
+  }
+  // Draft + two finals: the failed translation must not have been cached.
+  assert.equal(streamCalls.length, 3)
+  assert.match(harness.pluginLogText(), /llm translation failed: upstream exploded/)
+  const shown = harness.engineCommands().filter((command) => command.cmd === 'subtitle')
+  assert.equal(
+    shown.some((command) => command.translation === '半句译文'),
+    false,
+  )
+
+  // The request follows the dsh-llm GenerateOptions contract.
+  assert.equal(typeof streamCalls[0].system, 'string')
+  assert.equal(
+    streamCalls[0].messages.some((message) => message.role === 'system'),
+    false,
+  )
+  assert.equal(streamCalls[0].signal instanceof AbortSignal, true)
+})
+
+test('a broken glossary is rejected and the previous table keeps working', { skip: SKIP }, async (t) => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+
+  const saved = await harness.request('POST', '/glossary', { text: '猫=猫咪\n' })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body.terms, [{ source: '猫', target: '猫咪' }])
+
+  const broken = await harness.request('POST', '/glossary', { text: '猫=猫咪\nbroken line\n' })
+  assert.equal(broken.status, 400)
+  assert.equal(broken.body.errors[0].line, 2)
+  assert.equal(broken.body.errors[0].code, 'missing-separator')
+
+  // The broken table never reached the disk: the working one is still there.
+  const current = await harness.request('GET', '/glossary')
+  assert.equal(current.status, 200)
+  assert.equal(current.body.text, '猫=猫咪\n')
+  assert.equal(current.body.errors.length, 0)
+})
+
+test('the glossary is rewritten onto the translation the panel shows', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async () => 'Hollow Knight 的世界'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const saved = await harness.request('POST', '/glossary', { text: 'Hollow Knight=空洞骑士\n' })
+  assert.equal(saved.status, 200)
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await waitFor(async () => {
+    const current = await harness.state()
+    return current.segments.length === 2 && current.segments.every((segment) => segment.status === 'done')
+      ? current
+      : null
+  }, 'both segments to be translated')
+
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['空洞骑士 的世界', '空洞骑士 的世界'],
+  )
+  // The overlay is painted by the Python engine, so it gets the untouched
+  // translation and applies the same term table itself.
+  const finals = harness.engineCommands().filter((command) => command.cmd === 'subtitle' && !command.partial)
+  assert.equal(finals[0].translation, 'Hollow Knight 的世界')
+  const tables = harness.engineCommands().filter((command) => command.cmd === 'glossary')
+  assert.equal(tables[tables.length - 1].text, 'Hollow Knight=空洞骑士\n')
+})
+
+test('the glossary is injected into the translation prompt', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({
+    services: {
+      llm: {
+        stream: (options) => {
+          streamCalls.push(options)
+          return (async function* () {
+            yield { type: 'text-delta', text: '空洞骑士' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
+    },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/glossary', { text: 'Hollow Knight=空洞骑士\n' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await waitFor(async () => {
+    const current = await harness.state()
+    return current.segments.length === 2 && current.segments.every((segment) => segment.status === 'done')
+      ? current
+      : null
+  }, 'both segments to be translated')
+
+  assert.ok(streamCalls.length > 0)
+  assert.match(streamCalls[0].system, /术语对照表：\{"Hollow Knight":"空洞骑士"\}/)
+})
+
+test('an engine crash clears the speaking state and reports the exit code', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ mode: 'crash' })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await waitFor(async () => {
+    const current = await harness.state()
+    return current.phase === 'error' ? current : null
+  }, 'the crash to be reported')
+
+  assert.match(state.error, /音频引擎已退出（代码 1）/)
+  assert.equal(state.running, false)
+  assert.equal(state.speaking, false)
+  assert.equal(state.level, 0)
+})
+
+test('POST /start validates the language and keeps the current overlay choice', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '你好') } })
+  t.after(() => harness.dispose())
+
+  const missing = await harness.request('POST', '/start', {})
+  assert.equal(missing.status, 400)
+  assert.equal(missing.body.error, '不支持的源语言')
+
+  const unsupported = await harness.request('POST', '/start', { sourceLanguage: 'fr' })
+  assert.equal(unsupported.status, 400)
+
+  // Language detection was removed: `auto` is no longer a source language.
+  const removed = await harness.request('POST', '/start', { sourceLanguage: 'auto' })
+  assert.equal(removed.status, 400)
+
+  const hidden = await harness.request('POST', '/overlay', { visible: false })
+  assert.equal(hidden.status, 200)
+  assert.equal(hidden.body.overlayVisible, false)
+
+  const started = await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  assert.equal(started.status, 200)
+  assert.equal(started.body.overlayVisible, false)
+
+  const overlay = await waitFor(
+    async () => harness.engineCommands().find((command) => command.cmd === 'overlay'),
+    'the overlay command',
+  )
+  assert.equal(overlay.visible, false)
+})
+
+test('a stale auto config falls back to Japanese and says so', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ config: { sourceLanguage: 'auto' } })
+  t.after(() => harness.dispose())
+
+  const state = await harness.state()
+  assert.equal(state.sourceLanguage, 'ja')
+  assert.match(harness.pluginLogText(), /unsupported sourceLanguage "auto"; using ja/)
+})
+
+test('switching the language needs a stop first', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '你好') } })
+  t.after(() => harness.dispose())
+
+  const started = await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  assert.equal(started.status, 200)
+  await waitFor(async () => (await harness.state()).running, 'the engine to run')
+
+  // Same language: still idempotent.
+  const same = await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  assert.equal(same.status, 200)
+  assert.equal(same.body.sourceLanguage, 'ja')
+
+  // A different language would leave recognition and translation disagreeing.
+  const switched = await harness.request('POST', '/start', { sourceLanguage: 'en' })
+  assert.equal(switched.status, 409)
+  assert.equal(switched.body.error, '识别进行中，请先停止再切换源语言')
+  assert.equal((await harness.state()).sourceLanguage, 'ja')
+
+  const stopped = await harness.request('POST', '/stop')
+  assert.equal(stopped.status, 200)
+  const restarted = await harness.request('POST', '/start', { sourceLanguage: 'en' })
+  assert.equal(restarted.status, 200)
+  assert.equal(restarted.body.sourceLanguage, 'en')
+  await waitFor(async () => (await harness.state()).running, 'the engine to restart')
+})
+
+test('the macOS helpers are built and reachable', async (t) => {
+  if (process.platform !== 'darwin') {
+    assert.deepEqual(await ensureMacHelpers(), {})
+    return
+  }
+  const helpers = await ensureMacHelpers(() => {})
+  if (!helpers.tap || !helpers.overlay) {
+    t.skip('the Swift helpers could not be built on this machine')
+    return
+  }
+  for (const binary of [helpers.tap, helpers.overlay]) {
+    assert.ok(path.isAbsolute(binary))
+    assert.ok(fs.existsSync(binary), `${binary} should exist`)
+    assert.ok(fs.statSync(binary).mode & 0o111, `${binary} should be executable`)
+  }
+  assert.match(path.basename(helpers.tap), /^mac-tap/)
+  assert.match(path.basename(helpers.overlay), /^mac-overlay/)
+})

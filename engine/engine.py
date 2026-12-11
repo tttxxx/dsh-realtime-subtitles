@@ -19,9 +19,12 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
 import base64
+import fractions
 import io
 import json
 import queue
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +33,12 @@ import urllib.request
 import wave
 from collections import deque
 from typing import Any
+
+# The term table lives next to this file so the engine can read it without
+# any install step.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from glossary import Glossary  # noqa: E402  (needs the path above)
 
 try:
     import numpy as np
@@ -51,6 +60,14 @@ try:
     import webrtcvad
 except Exception:  # pragma: no cover - optional
     webrtcvad = None
+
+try:
+    # PyAV ships with faster-whisper, so it is always present in a working
+    # installation.  It provides the high quality resampler used to bring the
+    # CoreAudio tap rate (48 kHz) down to the 16 kHz the recogniser expects.
+    import av
+except Exception:  # pragma: no cover - optional
+    av = None
 
 
 SAMPLE_RATE = 16000
@@ -126,23 +143,45 @@ def _asset_size(path: str) -> int:
         return 0
 
 
+def _remote_size(url: str) -> int:
+    """The size of the remote file, or 0 when the server does not announce one."""
+    try:
+        request = urllib.request.Request(
+            url, method="HEAD", headers={"User-Agent": "DSH-Realtime-Subtitles/1.1"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return int(response.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
 def ensure_whisper_model(model_dir: str, repo: str = MODEL_REPO, origin: str = MODEL_ORIGIN) -> None:
     """Download the CTranslate2 Whisper files once, with visible progress."""
     os.makedirs(model_dir, exist_ok=True)
     for name in MODEL_FILES:
         dest = os.path.join(model_dir, name)
+        url = f"{origin.rstrip('/')}/{repo}/resolve/main/{name}"
         current = _asset_size(dest)
         minimum = 1_000_000 if name == "model.bin" else 32
+        expected = 0
         if current >= minimum:
-            continue
-        url = f"{origin.rstrip('/')}/{repo}/resolve/main/{name}"
+            # A truncated model is worse than a missing one: CTranslate2 reads
+            # the payload length from the file and crashes on a short one, so
+            # the size on disk has to match the size the server announces.
+            expected = _remote_size(url)
+            if expected == 0 or current == expected:
+                continue
         emit({
             "type": "asr-prepare",
             "phase": "downloading",
             "resource": name,
             "completedBytes": 0,
-            "totalBytes": 0,
-            "message": f"正在下载语音模型 {name}…",
+            "totalBytes": expected,
+            "message": (
+                f"语音模型 {name} 不完整，正在重新下载…"
+                if expected
+                else f"正在下载语音模型 {name}…"
+            ),
         })
         tmp = f"{dest}.part"
         request = urllib.request.Request(url, headers={"User-Agent": "DSH-Realtime-Subtitles/1.1"})
@@ -170,7 +209,7 @@ def ensure_whisper_model(model_dir: str, repo: str = MODEL_REPO, origin: str = M
                         "totalBytes": total,
                         "message": f"正在下载语音模型 {name}…",
                     })
-        if completed < minimum:
+        if completed < minimum or (total and completed != total):
             try:
                 os.remove(tmp)
             except OSError:
@@ -232,11 +271,10 @@ class LocalAsr:
         with wave.open(io.BytesIO(audio), "rb") as wav:
             raw = wav.readframes(wav.getnframes())
         samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        language_arg = None if language == "auto" else language
         with self.lock:
             segments, _info = self.model.transcribe(
                 samples,
-                language=language_arg,
+                language=language,
                 beam_size=1,
                 best_of=1,
                 temperature=0.0,
@@ -438,7 +476,7 @@ class Overlay:
 
     def __init__(self, font_size: int, opacity: float, position: str) -> None:
         self.font_size = max(14, min(72, int(font_size)))
-        self.opacity = max(0.25, min(1.0, float(opacity)))
+        self._opacity = max(0.25, min(1.0, float(opacity)))
         self.position = position if position in ("bottom", "top") else "bottom"
         self.visible = False
         self.hide_after_ms = 6500
@@ -450,6 +488,20 @@ class Overlay:
         self.source_label: Any = None
         self.error: str | None = None
         self.done = threading.Event()
+
+    @property
+    def opacity(self) -> float:
+        return self._opacity
+
+    @opacity.setter
+    def opacity(self, value: float) -> None:
+        self._opacity = max(0.25, min(1.0, float(value)))
+        root = self.root
+        if root is not None:
+            try:
+                root.attributes("-alpha", self._opacity)
+            except Exception:
+                pass
 
     def run(self) -> None:
         """Create and run the overlay on the calling (main) thread.
@@ -641,17 +693,321 @@ class Overlay:
             pass
 
 
+class MonoResampler:
+    """Resample mono float32 PCM from the CoreAudio tap rate down to 16 kHz.
+
+    The tap is pinned to 48 kHz by CoreAudio while the recogniser wants
+    16 kHz, so the stream has to be converted before the VAD sees it.
+    """
+
+    def __init__(self, in_rate: int, out_rate: int = SAMPLE_RATE) -> None:
+        if av is None:
+            raise RuntimeError("PyAV is required for the macOS system audio tap")
+        self.in_rate = int(in_rate)
+        self.out_rate = int(out_rate)
+        self._resampler = av.AudioResampler(format="fltp", layout="mono", rate=self.out_rate)
+        self._pts = 0
+
+    def process(self, samples: Any) -> Any:
+        if samples is None or samples.size == 0:
+            return np.zeros((0,), dtype=np.float32)
+        frame = av.AudioFrame.from_ndarray(
+            np.ascontiguousarray(samples, dtype=np.float32).reshape(1, -1),
+            format="fltp",
+            layout="mono",
+        )
+        frame.sample_rate = self.in_rate
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, self.in_rate)
+        self._pts += int(samples.size)
+        chunks = [resampled.to_ndarray().reshape(-1) for resampled in self._resampler.resample(frame)]
+        if not chunks:
+            return np.zeros((0,), dtype=np.float32)
+        return np.concatenate(chunks)
+
+
+class MacTapCapture:
+    """Read the CoreAudio process tap produced by the ``mac-tap`` helper.
+
+    The helper writes a 12 byte header (magic ``RSTP``, source rate, channel
+    count) followed by mono float32 PCM at the source rate.  This class turns
+    that stream into 100 ms blocks shaped like the soundcard blocks the rest of
+    the engine expects.
+    """
+
+    MAGIC = b"RSTP"
+    HEADER_SIZE = 12
+
+    def __init__(self, binary: str) -> None:
+        self.binary = binary
+        self.process: subprocess.Popen | None = None
+        self.rate = 0
+        self.channels = 1
+        self.error: str | None = None
+
+    def start(self) -> None:
+        self.process = subprocess.Popen(
+            [self.binary],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        threading.Thread(target=self._drain_stderr, name="tap-stderr", daemon=True).start()
+        self.rate, self.channels = self.parse_header(self._read_exactly(self.HEADER_SIZE))
+        log(f"mac-tap ready: rate={self.rate} channels={self.channels}")
+
+    @classmethod
+    def parse_header(cls, header: bytes) -> tuple[int, int]:
+        """Return the source rate and channel count the helper announced."""
+        if len(header) < cls.HEADER_SIZE:
+            raise RuntimeError("mac-tap helper did not deliver a header")
+        magic, rate, channels = struct.unpack("<4sII", header)
+        if magic != cls.MAGIC:
+            raise RuntimeError(f"mac-tap helper returned an unexpected header: {magic!r}")
+        return int(rate), int(channels)
+
+    def _drain_stderr(self) -> None:
+        process = self.process
+        if process is None or process.stderr is None:
+            return
+        try:
+            for line in process.stderr:
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    log(text)
+        except Exception:
+            pass
+
+    def _read_exactly(self, count: int) -> bytes:
+        process = self.process
+        if process is None or process.stdout is None:
+            return b""
+        out = b""
+        while len(out) < count:
+            chunk = process.stdout.read(count - len(out))
+            if not chunk:
+                break
+            out += chunk
+        return out
+
+    def blocks(self) -> Any:
+        """Yield 100 ms mono blocks at 16 kHz."""
+        process = self.process
+        if process is None or process.stdout is None:
+            return
+        resampler = MonoResampler(self.rate, SAMPLE_RATE)
+        pending = np.zeros((0,), dtype=np.float32)
+        buffer = b""
+        while not self.stop_event.is_set():
+            data = process.stdout.read1(4096)
+            if not data:
+                break
+            buffer += data
+            usable = len(buffer) - (len(buffer) % 4)
+            if not usable:
+                continue
+            samples = np.frombuffer(buffer[:usable], dtype="<f4")
+            buffer = buffer[usable:]
+            converted = resampler.process(samples)
+            if converted.size:
+                pending = np.concatenate((pending, converted))
+            while pending.size >= BLOCK_FRAMES:
+                block = pending[:BLOCK_FRAMES]
+                pending = pending[BLOCK_FRAMES:]
+                yield block.reshape(-1, 1)
+
+    stop_event = threading.Event()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        process = self.process
+        self.process = None
+        if process is None:
+            return
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+
+class MacOverlay:
+    """Native macOS subtitle window driven by the ``mac-overlay`` helper.
+
+    The helper is a separate process that owns an AppKit window, so the engine
+    only has to push JSON commands down its stdin.  Commands issued before the
+    helper is up are queued and replayed once it starts.
+    """
+
+    def __init__(self, binary: str, font_size: int, opacity: float, position: str) -> None:
+        self.binary = binary
+        self.font_size = max(14, min(72, int(font_size)))
+        self._opacity = max(0.25, min(1.0, float(opacity)))
+        self.position = position if position in ("bottom", "top") else "bottom"
+        self.visible = False
+        self.error: str | None = None
+        self.done = threading.Event()
+        self.process: subprocess.Popen | None = None
+        self._lock = threading.RLock()
+        self._pending: list[dict[str, Any]] = []
+        self._last: tuple[str, str] = ("", "")
+        self._stderr_thread: threading.Thread | None = None
+
+    # -- lifecycle ---------------------------------------------------
+    def run(self) -> None:
+        try:
+            self.process = subprocess.Popen(
+                [self.binary],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        except Exception as exc:  # pragma: no cover - environment dependent
+            self.error = str(exc)
+            log(f"mac-overlay failed to start: {exc}")
+            emit({"type": "overlay-error", "message": str(exc)})
+            self.done.set()
+            return
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, name="overlay-stderr", daemon=True)
+        self._stderr_thread.start()
+        with self._lock:
+            pending, self._pending = self._pending, []
+        for command in pending:
+            self._write(command)
+
+    def _drain_stderr(self) -> None:
+        process = self.process
+        if process is None or process.stderr is None:
+            return
+        try:
+            for line in process.stderr:
+                text = line.strip()
+                if text:
+                    log(text)
+        except Exception:
+            pass
+
+    def _write(self, command: dict[str, Any]) -> None:
+        with self._lock:
+            process = self.process
+            if process is None or process.stdin is None or process.poll() is not None:
+                self._pending.append(command)
+                return
+            try:
+                process.stdin.write(json.dumps(command, ensure_ascii=False) + "\n")
+                process.stdin.flush()
+            except Exception as exc:
+                log(f"mac-overlay write failed: {exc}")
+                self._pending.append(command)
+
+    # -- overlay API -------------------------------------------------
+    @property
+    def opacity(self) -> float:
+        return self._opacity
+
+    @opacity.setter
+    def opacity(self, value: float) -> None:
+        self._opacity = max(0.25, min(1.0, float(value)))
+        self._write(self._configure_command())
+
+    def _configure_command(self) -> dict[str, Any]:
+        return {
+            "cmd": "configure",
+            "fontSize": float(self.font_size),
+            "position": self.position,
+            "opacity": float(self._opacity),
+        }
+
+    def show(self, translation: str, source: str) -> None:
+        self._last = (translation or "", source or "")
+        if not self.visible:
+            return
+        self._write({
+            "cmd": "show",
+            "translation": self._last[0],
+            "source": self._last[1],
+            "fontSize": float(self.font_size),
+            "position": self.position,
+            "opacity": float(self._opacity),
+        })
+
+    def set_visible(self, visible: bool) -> None:
+        self.visible = bool(visible)
+        if not self.visible:
+            self._write({"cmd": "hide"})
+        elif self._last != ("", ""):
+            self.show(*self._last)
+
+    def configure(self, font_size: int | None = None, position: str | None = None) -> None:
+        if font_size is not None:
+            self.font_size = max(14, min(72, int(font_size)))
+        if position in ("bottom", "top"):
+            self.position = position
+        self._write(self._configure_command())
+
+    def hide(self) -> None:
+        self._write({"cmd": "hide"})
+
+    def quit(self) -> None:
+        self._write({"cmd": "quit"})
+        process = self.process
+        self.process = None
+        if process is not None:
+            try:
+                process.stdin.close()
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+        self.done.set()
+
+
 class Engine:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.stop = threading.Event()
         self.speaking = False
-        self.overlay = Overlay(args.font_size, args.opacity, args.position)
+        self.overlay = self._make_overlay()
         self.capture_thread: threading.Thread | None = None
         self.reader_thread: threading.Thread | None = None
         self.asr: LocalAsr | None = None
         self.asr_worker: AsrWorker | None = None
+        self.glossary = Glossary()
+        self._load_glossary_file(args.glossary)
         self.stats = {"blocks": 0, "speechChunks": 0, "lastError": None}
+
+    def _make_overlay(self) -> Any:
+        """Pick the overlay backend: the native helper on macOS, Tk elsewhere."""
+        binary = (getattr(self.args, "overlay_binary", "") or "").strip()
+        if binary and os.path.exists(binary) and sys.platform == "darwin":
+            return MacOverlay(binary, self.args.font_size, self.args.opacity, self.args.position)
+        return Overlay(self.args.font_size, self.args.opacity, self.args.position)
+
+    def _load_glossary_file(self, path: str) -> None:
+        """Read the term table from disk; the Host may push a newer one later."""
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError:
+            return
+        self.glossary.load(raw)
+        log(f"glossary loaded from {path}: {len(self.glossary.terms)} terms")
 
     # ---------------------------------------------------------------- control
     def start(self) -> None:
@@ -717,9 +1073,12 @@ class Engine:
             kind = command.get("cmd")
             if kind == "subtitle":
                 self.overlay.show(
-                    str(command.get("translation") or ""),
+                    self.glossary.apply(str(command.get("translation") or "")),
                     str(command.get("source") or ""),
                 )
+            elif kind == "glossary":
+                self.glossary.load(str(command.get("text") or ""))
+                log(f"glossary loaded: {len(self.glossary.terms)} terms")
             elif kind == "overlay":
                 if "visible" in command:
                     self.overlay.set_visible(bool(command["visible"]))
@@ -731,7 +1090,10 @@ class Engine:
                     except Exception:
                         pass
                 if command.get("visible") and command.get("text"):
-                    self.overlay.show(str(command.get("text")), str(command.get("source") or ""))
+                    self.overlay.show(
+                        self.glossary.apply(str(command.get("text"))),
+                        str(command.get("source") or ""),
+                    )
             elif kind == "hide":
                 self.overlay.hide()
             elif kind == "quit":
@@ -758,61 +1120,103 @@ class Engine:
         speaker = sc.default_speaker()
         return sc.get_microphone(id=str(speaker.name), include_loopback=True)
 
-    def _capture_loop(self) -> None:
-        try:
-            mic = self._find_loopback()
-        except Exception as exc:
-            self.stats["lastError"] = str(exc)
-            emit({"type": "error", "code": "audio-device", "message": str(exc)})
-            return
+    def _open_capture(self) -> tuple[str, Any]:
+        """Return the capture device name and a generator of 100 ms blocks."""
+        tap_binary = (getattr(self.args, "tap_binary", "") or "").strip()
+        if tap_binary and sys.platform == "darwin":
+            if not os.path.exists(tap_binary):
+                raise RuntimeError(f"找不到系统音频采集程序：{tap_binary}")
+            return self._mac_tap_source(tap_binary)
+        return self._soundcard_source()
 
-        emit({"type": "audio-device", "name": str(mic.name)})
-        segmenter = Segmenter(self.args.lang)
-        level_at = 0.0
-        last_speech_emit = 0.0
-        try:
+    def _soundcard_source(self) -> tuple[str, Any]:
+        mic = self._find_loopback()
+        name = str(mic.name)
+
+        def generator() -> Any:
             with mic.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=BLOCK_FRAMES) as recorder:
                 while not self.stop.is_set():
                     block = recorder.record(numframes=BLOCK_FRAMES)
                     if block is None or len(block) == 0:
                         continue
-                    self.stats["blocks"] += 1
-                    level = rms_level(block)
-                    now = time.time()
-                    if now - level_at >= 0.2:
-                        level_at = now
-                        emit({"type": "level", "level": round(level, 3)})
-                    if now - last_speech_emit >= 1.0 and self.speaking:
-                        last_speech_emit = now
-                        emit({"type": "speech", "speaking": True, "level": level})
+                    yield block
 
-                    # Split the 100 ms block into 30 ms VAD frames.
-                    frames = []
-                    for start in range(0, len(block), VAD_FRAME):
-                        frame = block[start:start + VAD_FRAME]
-                        if len(frame) == VAD_FRAME:
-                            frames.append(frame)
-                    for event in segmenter.push(frames):
-                        if event.get("type") == "speech":
-                            self.speaking = bool(event.get("speaking"))
-                            if self.speaking:
-                                last_speech_emit = time.time()
+        return name, generator()
+
+    def _mac_tap_source(self, binary: str) -> tuple[str, Any]:
+        capture = MacTapCapture(binary)
+        capture.start()
+        name = f"macOS 系统输出（CoreAudio Tap，{capture.rate} Hz）"
+
+        def generator() -> Any:
+            try:
+                for block in capture.blocks():
+                    yield block
+            finally:
+                capture.close()
+
+        return name, generator()
+
+    def _capture_loop(self) -> None:
+        try:
+            name, blocks = self._open_capture()
+        except Exception as exc:
+            self.stats["lastError"] = str(exc)
+            emit({"type": "error", "code": "audio-device", "message": str(exc)})
+            return
+
+        emit({"type": "audio-device", "name": name})
+        segmenter = Segmenter(self.args.lang)
+        level_at = 0.0
+        last_speech_emit = 0.0
+        try:
+            for block in blocks:
+                if self.stop.is_set():
+                    break
+                self.stats["blocks"] += 1
+                level = rms_level(block)
+                now = time.time()
+                if now - level_at >= 0.2:
+                    level_at = now
+                    emit({"type": "level", "level": round(level, 3)})
+                if now - last_speech_emit >= 1.0 and self.speaking:
+                    last_speech_emit = now
+                    emit({"type": "speech", "speaking": True, "level": level})
+
+                # Split the 100 ms block into 30 ms VAD frames.
+                frames = []
+                for start in range(0, len(block), VAD_FRAME):
+                    frame = block[start:start + VAD_FRAME]
+                    if len(frame) == VAD_FRAME:
+                        frames.append(frame)
+                for event in segmenter.push(frames):
+                    if event.get("type") == "speech":
+                        self.speaking = bool(event.get("speaking"))
+                        if self.speaking:
+                            last_speech_emit = time.time()
+                        emit(event)
+                    elif event.get("type") == "chunk":
+                        self.stats["speechChunks"] += 1
+                        if self.asr_worker is not None:
+                            self.asr_worker.submit(event)
+                        else:
                             emit(event)
-                        elif event.get("type") == "chunk":
-                            self.stats["speechChunks"] += 1
-                            if self.asr_worker is not None:
-                                self.asr_worker.submit(event)
-                            else:
-                                emit(event)
         except Exception as exc:
             self.stats["lastError"] = str(exc)
             log(traceback.format_exc())
             emit({"type": "error", "code": "capture", "message": str(exc)})
+        finally:
+            closer = getattr(blocks, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--lang", default="ja", choices=["ja", "en", "auto"])
+    parser.add_argument("--lang", default="ja", choices=["ja", "en"])
     parser.add_argument("--device", default="")
     parser.add_argument("--font-size", type=int, default=30)
     parser.add_argument("--opacity", type=float, default=0.9)
@@ -823,6 +1227,9 @@ def main() -> int:
     parser.add_argument("--asr-draft-repo", default="Systran/faster-whisper-tiny")
     parser.add_argument("--asr-device", default="cpu", choices=["cpu", "cuda", "auto"])
     parser.add_argument("--asr-compute", default="int8")
+    parser.add_argument("--glossary", default="")
+    parser.add_argument("--tap-binary", default="", help="path to the macOS system audio tap helper")
+    parser.add_argument("--overlay-binary", default="", help="path to the macOS native overlay helper")
     args = parser.parse_args()
 
     try:

@@ -31,14 +31,23 @@
   "files": [
     "index.js",
     "client.js",
+    "glossary.js",
     "cordis.patch.yml",
     "engine/engine.py",
+    "engine/glossary.py",
+    "engine/mac-tap.swift",
+    "engine/mac-overlay.swift",
     "locale/*.json",
     "icon.svg",
     "docs/preview.png",
+    "screenshots.json",
     "LICENSE",
     "README.md"
   ],
+  "scripts": {
+    "test": "node --test test/",
+    "test:python": "python3 -m unittest discover -s test -p 'test_*.py'"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

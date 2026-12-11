@@ -30,7 +30,6 @@ window.__ModuleLoader__.load({
         'overlay.off': '关',
         'source.ja': '日语',
         'source.en': '英语',
-        'source.auto': '自动检测',
         'target.zh': '简体中文',
         'target.en': '英语',
         'position.bottom': '底部',
@@ -65,6 +64,21 @@ window.__ModuleLoader__.load({
         'device.system': '系统扬声器',
         'device.vad': '人声检测',
         'device.python': '音频引擎',
+        'glossary.title': '术语表',
+        'glossary.hint': '每行一条：原词=译名；# 开头为注释。译文会按术语表强制替换，同时注入翻译提示词。',
+        'glossary.placeholder': 'Hollow Knight=空洞骑士\n猫=猫咪',
+        'glossary.save': '保存术语表',
+        'glossary.saving': '保存中…',
+        'glossary.saved': '已保存',
+        'glossary.count': '术语',
+        'glossary.loadFailed': '读取术语表失败',
+        'glossary.saveFailed': '保存术语表失败',
+        'glossary.line': '第',
+        'glossary.lineEnd': '行',
+        'glossary.error.missing-separator': '缺少 “=”，应写成 原词=译名',
+        'glossary.error.missing-source': '缺少原词',
+        'glossary.error.missing-target': '缺少译名',
+        'glossary.error.too-many': '术语太多（上限 500 条）',
         'footer.note': '本地识别 · 匿名翻译 · 音频不会上传',
         'empty.badge': '实时',
       },
@@ -89,7 +103,6 @@ window.__ModuleLoader__.load({
         'overlay.off': 'Off',
         'source.ja': 'Japanese',
         'source.en': 'English',
-        'source.auto': 'Auto detect',
         'target.zh': 'Simplified Chinese',
         'target.en': 'English',
         'position.bottom': 'Bottom',
@@ -124,6 +137,21 @@ window.__ModuleLoader__.load({
         'device.system': 'System speakers',
         'device.vad': 'Voice detection',
         'device.python': 'Audio engine',
+        'glossary.title': 'Glossary',
+        'glossary.hint': 'One pair per line, source=target. Lines starting with # are comments. The table is forced onto the translation and injected into the prompt.',
+        'glossary.placeholder': 'Hollow Knight=Hollow Knight\n猫=cat',
+        'glossary.save': 'Save glossary',
+        'glossary.saving': 'Saving…',
+        'glossary.saved': 'Saved',
+        'glossary.count': 'Terms',
+        'glossary.loadFailed': 'Could not load the glossary',
+        'glossary.saveFailed': 'Could not save the glossary',
+        'glossary.line': 'Line',
+        'glossary.lineEnd': '',
+        'glossary.error.missing-separator': 'Missing “=”, expected source=target',
+        'glossary.error.missing-source': 'Missing source term',
+        'glossary.error.missing-target': 'Missing target term',
+        'glossary.error.too-many': 'Too many terms (limit 500)',
         'footer.note': 'Local recognition · anonymous translation · audio never uploaded',
         'empty.badge': 'Live',
       },
@@ -191,6 +219,15 @@ window.__ModuleLoader__.load({
 .rts-seg{display:inline-flex;padding:2px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);gap:2px;}
 .rts-seg button{border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;height:26px;padding:0 11px;cursor:pointer;}
 .rts-seg button[aria-pressed=true]{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 1px 3px rgba(0,0,0,.1);}
+.rts-textarea{width:100%;min-height:120px;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:19px;padding:9px 10px;outline:none;resize:vertical;}
+.rts-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px;}
+.rts-glossary-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;}
+.rts-glossary-status{font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary);}
+.rts-glossary-status[data-status=error]{color:var(--dsw-alias-state-error-primary);}
+.rts-glossary-status[data-status=saved]{color:var(--dsw-alias-state-success-primary);}
+.rts-glossary-errors{margin:10px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px;font-size:10px;line-height:16px;color:var(--dsw-alias-state-error-primary);}
+.rts-glossary-errors li{display:flex;gap:6px;}
+.rts-glossary-errors .line{flex:none;font-variant-numeric:tabular-nums;}
 .rts-hints{padding:15px 16px;}
 .rts-hints ol{margin:0;padding-left:17px;display:flex;flex-direction:column;gap:8px;font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary);}
 .rts-hints li::marker{color:var(--dsw-alias-brand-primary);font-weight:650;}
@@ -415,6 +452,120 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function GlossaryEditor({ t }) {
+      const [text, setText] = useState('')
+      const [count, setCount] = useState(0)
+      const [errors, setErrors] = useState([])
+      const [status, setStatus] = useState('idle')
+      const [message, setMessage] = useState('')
+
+      useEffect(() => {
+        let active = true
+        fetch(`${ROUTE}/glossary`, { cache: 'no-store' })
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+          .then((value) => {
+            if (!active) return
+            setText(String(value?.text ?? ''))
+            setCount(Array.isArray(value?.terms) ? value.terms.length : 0)
+            setErrors([])
+            setStatus('idle')
+          })
+          .catch(() => {
+            if (!active) return
+            setStatus('error')
+            setMessage(t('glossary.loadFailed'))
+          })
+        return () => {
+          active = false
+        }
+      }, [])
+
+      const save = useCallback(async () => {
+        setStatus('saving')
+        setMessage('')
+        setErrors([])
+        try {
+          const response = await fetch(`${ROUTE}/glossary`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+          })
+          const value = await response.json().catch(() => ({}))
+          if (!response.ok) {
+            setErrors(Array.isArray(value?.errors) ? value.errors : [])
+            setStatus('error')
+            setMessage(value?.error || t('glossary.saveFailed'))
+            return
+          }
+          setCount(Array.isArray(value?.terms) ? value.terms.length : 0)
+          setStatus('saved')
+          setMessage(t('glossary.saved'))
+        } catch {
+          setStatus('error')
+          setMessage(t('glossary.saveFailed'))
+        }
+      }, [text, t])
+
+      const statusText =
+        status === 'saving'
+          ? t('glossary.saving')
+          : status === 'saved'
+            ? t('glossary.saved')
+            : status === 'error'
+              ? message || t('glossary.saveFailed')
+              : `${t('glossary.count')} · ${count}`
+
+      return h(
+        'section',
+        { className: 'rts-card rts-panel' },
+        h('h3', null, t('glossary.title')),
+        h('p', { className: 'rts-switch-hint', style: { margin: '0 0 9px' } }, t('glossary.hint')),
+        h('textarea', {
+          className: 'rts-textarea',
+          value: text,
+          spellCheck: false,
+          placeholder: t('glossary.placeholder'),
+          'aria-label': t('glossary.title'),
+          onChange: (event) => {
+            setText(event.target.value)
+            setStatus('idle')
+            setMessage('')
+          },
+        }),
+        h(
+          'div',
+          { className: 'rts-glossary-meta' },
+          h('span', { className: 'rts-glossary-status', 'data-status': status }, statusText),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'rts-button',
+              disabled: status === 'saving',
+              onClick: save,
+            },
+            t('glossary.save'),
+          ),
+        ),
+        errors.length
+          ? h(
+              'ul',
+              { className: 'rts-glossary-errors' },
+              errors.map((item, index) => {
+                const key = `glossary.error.${item?.code ?? 'missing-separator'}`
+                const localized = t(key)
+                return h(
+                  'li',
+                  { key: `${item?.code ?? 'error'}-${item?.line ?? index}` },
+                  h('span', { className: 'line' }, `${t('glossary.line')} ${item?.line ?? '?'}${t('glossary.lineEnd')}`),
+                  h('span', null, localized && localized !== key ? localized : item?.message || key),
+                )
+              }),
+            )
+          : null,
+      )
+    }
+
     function SidePanel({ state, t, disabled, onChangeOverlay }) {
       const overlay = state.overlayVisible
       return h(
@@ -482,6 +633,7 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
+        h(GlossaryEditor, { t }),
         h(
           'section',
           { className: 'rts-card rts-hints' },
@@ -679,7 +831,6 @@ window.__ModuleLoader__.load({
                 },
                 h('option', { value: 'ja' }, t('source.ja')),
                 h('option', { value: 'en' }, t('source.en')),
-                h('option', { value: 'auto' }, t('source.auto')),
               ),
             ),
             h(

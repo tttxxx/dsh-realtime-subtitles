@@ -1,0 +1,147 @@
+{
+  "apply": [
+    {
+      "name": "the longest term wins",
+      "table": "Hollow Knight=空洞骑士\nHollow=空洞",
+      "text": "Hollow Knight 空洞",
+      "expected": "空洞骑士 空洞"
+    },
+    {
+      "name": "an ASCII term stays inside word boundaries",
+      "table": "AI=人工智能",
+      "text": "PAID AI AIGC",
+      "expected": "PAID 人工智能 AIGC"
+    },
+    {
+      "name": "an underscore counts as a word character",
+      "table": "AI=人工智能",
+      "text": "my_AI model",
+      "expected": "my_AI model"
+    },
+    {
+      "name": "a digit counts as a word character",
+      "table": "GPT=聊天机器人",
+      "text": "GPT4 and GPT",
+      "expected": "GPT4 and 聊天机器人"
+    },
+    {
+      "name": "a Chinese term is a plain substring",
+      "table": "猫=猫咪",
+      "text": "这只猫很可爱",
+      "expected": "这只猫咪很可爱"
+    },
+    {
+      "name": "a Japanese term is a plain substring",
+      "table": "猫=ねこ",
+      "text": "猫が好き",
+      "expected": "ねこが好き"
+    },
+    {
+      "name": "a target that contains its source stays untouched",
+      "table": "猫=猫咪",
+      "text": "猫咪在睡觉",
+      "expected": "猫咪在睡觉"
+    },
+    {
+      "name": "two terms never chain into each other",
+      "table": "A=B\nB=C",
+      "text": "A",
+      "expected": "B"
+    },
+    {
+      "name": "a term is replaced inside a longer word",
+      "table": "苹果=Apple",
+      "text": "苹果手机",
+      "expected": "Apple手机"
+    },
+    {
+      "name": "several terms in one line",
+      "table": "猫=猫咪\n狗=小狗",
+      "text": "猫和狗",
+      "expected": "猫咪和小狗"
+    },
+    {
+      "name": "an empty table changes nothing",
+      "table": "",
+      "text": "随便什么",
+      "expected": "随便什么"
+    },
+    {
+      "name": "the term table is case sensitive",
+      "table": "ai=人工智能",
+      "text": "AI",
+      "expected": "AI"
+    },
+    {
+      "name": "a term with punctuation",
+      "table": "C++=C加加",
+      "text": "我写 C++ 很久了",
+      "expected": "我写 C加加 很久了"
+    },
+    {
+      "name": "a term with a space",
+      "table": "New York=纽约",
+      "text": "I live in New York now",
+      "expected": "I live in 纽约 now"
+    },
+    {
+      "name": "a wording that is already correct stays as it is",
+      "table": "Hollow Knight=空洞骑士",
+      "text": "空洞骑士",
+      "expected": "空洞骑士"
+    }
+  ],
+  "parse": [
+    {
+      "name": "comments and blank lines are ignored",
+      "raw": "# 注释\n\n苹果=Apple\n",
+      "terms": [{ "source": "苹果", "target": "Apple" }],
+      "errors": []
+    },
+    {
+      "name": "a line without a separator is reported",
+      "raw": "苹果\n",
+      "terms": [],
+      "errors": [{ "line": 1, "code": "missing-separator" }]
+    },
+    {
+      "name": "a line without a target is reported",
+      "raw": "苹果=\n",
+      "terms": [],
+      "errors": [{ "line": 1, "code": "missing-target" }]
+    },
+    {
+      "name": "a line without a source is reported",
+      "raw": "=Apple\n",
+      "terms": [],
+      "errors": [{ "line": 1, "code": "missing-source" }]
+    },
+    {
+      "name": "the last line wins for a repeated source",
+      "raw": "苹果=Apple\n苹果=Pomme\n",
+      "terms": [{ "source": "苹果", "target": "Pomme" }],
+      "errors": []
+    },
+    {
+      "name": "spaces around a pair are ignored",
+      "raw": "  苹果 = Apple  \n",
+      "terms": [{ "source": "苹果", "target": "Apple" }],
+      "errors": []
+    },
+    {
+      "name": "carriage returns are handled",
+      "raw": "苹果=Apple\r\n猫=猫咪\r\n",
+      "terms": [
+        { "source": "苹果", "target": "Apple" },
+        { "source": "猫", "target": "猫咪" }
+      ],
+      "errors": []
+    },
+    {
+      "name": "the line number of an error is reported",
+      "raw": "# 注释\n苹果=Apple\n猫\n",
+      "terms": [{ "source": "苹果", "target": "Apple" }],
+      "errors": [{ "line": 3, "code": "missing-separator" }]
+    }
+  ]
+}

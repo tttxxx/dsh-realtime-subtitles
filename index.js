@@ -9,29 +9,304 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, appendFileSync } from 'node:fs'
+import { existsSync, mkdirSync, appendFileSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import os from 'node:os'
 import { createInterface } from 'node:readline'
+import { applyGlossary, buildTranslationSystemPrompt, parseGlossary } from './glossary.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ENGINE = path.join(HERE, 'engine', 'engine.py')
+const ENGINE_DIR = path.join(HERE, 'engine')
+const MAC_HELPER_DIR = path.join(ENGINE_DIR, '.build')
+// The two Swift helpers that give macOS a system-audio tap and a native
+// click-through subtitle window.
+const MAC_HELPERS = [
+  { key: 'tap', name: 'mac-tap' },
+  { key: 'overlay', name: 'mac-overlay' },
+]
 const ROUTE = '/api/realtime-subtitles'
-const PROVIDER_ID = 'sensevoice-local'
 const TARGET_LANGUAGE = 'zh-CN'
+// The spoken language is always chosen by hand (panel selector or plugin
+// config). Auto-detection is deliberately not offered: Whisper would have to
+// guess on every ~360 ms draft window, which costs latency and flips between
+// Japanese and English on short clips.
+const SOURCE_LANGUAGES = ['ja', 'en']
 const MAX_SEGMENTS = 80
-const MAX_QUEUE = 8
+const MAX_GLOSSARY_BYTES = 64 * 1024
+const PYTHON_MISSING =
+  '未找到可用的 Python（需要 Python 3.10+）。请安装 Python，或在插件配置中设置 pythonPath，或设置环境变量 DSH_REALTIME_PYTHON。'
+const PYTHON_PROBE =
+  'import soundcard, numpy, faster_whisper, ctranslate2; assert ctranslate2.__version__.startswith("4.5"); print("ok")'
+const PIP_PACKAGES = ['soundcard', 'faster-whisper==1.2.1', 'ctranslate2==4.5.0']
+// WebRTC VAD only sharpens the segmentation; the engine falls back to energy
+// detection, so a missing wheel must never fail the whole setup.
+const OPTIONAL_PACKAGES = ['webrtcvad-wheels']
+// PyPI answers very slowly from mainland China and a missing proxy makes pip
+// stall, so a failed install is retried through a mirror.
+const PIP_MIRROR = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+const NETWORK_FAILURE = /timed out|timeout|connection|network|temporary failure|ssl|proxy|resolve|read error/i
+const TRANSLATION_SYSTEM_PROMPT =
+  'You translate live video subtitles into Simplified Chinese. Return only the translation, ' +
+  'without quotes, explanations or speaker labels. Keep the tone natural and concise.'
 
 export const name = 'realtime-subtitles'
-export const inject = ['webServer', 'speechToText']
+export const inject = ['webServer']
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** An error whose HTTP status code is honoured by the route dispatcher. */
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message)
+    this.name = 'HttpError'
+    this.status = status
+  }
+}
+
+/**
+ * Reject a stream that did not end with a normal `stop`.
+ *
+ * `dsh-llm` reports the finish reason under `chunk.reason` (`{ kind, failure }`),
+ * never as a top-level `chunk.kind`. Without this guard a truncated (`max-tokens`)
+ * or failed (`error`) stream is accepted as a finished translation and cached.
+ */
+export function assertStreamFinished(chunk) {
+  if (chunk?.type !== 'finish') return
+  const reason = chunk.reason ?? {}
+  if (reason.kind === 'stop') return
+  throw new Error(reason.failure?.message || `翻译模型结束：${reason.kind ?? 'unknown'}`)
+}
 
 function clampNumber(value, min, max, fallback) {
   const number = Number(value)
   if (!Number.isFinite(number)) return fallback
   return Math.max(min, Math.min(max, number))
+}
+
+/** Resolve a bare command name against PATH; anything with a separator is checked directly. */
+export function resolveExecutable(candidate) {
+  if (!candidate) return null
+  if (candidate.includes('/') || candidate.includes('\\')) {
+    try {
+      return existsSync(candidate) ? candidate : null
+    } catch {
+      return null
+    }
+  }
+  const names = process.platform === 'win32' ? [`${candidate}.exe`, `${candidate}.cmd`, candidate] : [candidate]
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue
+    for (const name of names) {
+      const full = path.join(dir, name)
+      try {
+        if (existsSync(full)) return full
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Turn a failed `pip install` into something the user can act on.
+ *
+ * pip's own output is long, English and ends with generic hints, so a raw tail
+ * hides the real cause. An externally managed interpreter (PEP 668 — the default
+ * for Homebrew and Debian Python) needs different advice than an ordinary failure.
+ */
+export function describePipFailure(output, python = '') {
+  const text = String(output || '').trim()
+  if (/externally[- ]managed|PEP 668|--break-system-packages/i.test(text)) {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const venv = path.join(home, 'realtime-subtitles', 'venv')
+    const venvPython =
+      process.platform === 'win32' ? path.join(venv, 'Scripts', 'python.exe') : path.join(venv, 'bin', 'python')
+    return [
+      `无法安装语音识别组件：${python || '当前 Python'} 受 PEP 668 保护，禁止直接 pip install。`,
+      '插件会自动创建独立虚拟环境；若自动创建失败，请手动执行：',
+      `  ${python || 'python3'} -m venv "${venv}"`,
+      `  "${venvPython}" -m pip install soundcard faster-whisper==1.2.1 ctranslate2==4.5.0`,
+      `然后把 ${venvPython} 填入插件配置的 pythonPath（或设置环境变量 DSH_REALTIME_PYTHON）。`,
+    ].join('\n')
+  }
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const errorLine = lines.filter((line) => /^ERROR:/i.test(line)).pop()
+  const detail = (errorLine || lines[lines.length - 1] || '未知错误').slice(0, 400)
+  return `无法安装语音识别组件：${detail}`
+}
+
+/**
+ * The directory that holds the plugin's own data: the glossary, the Whisper
+ * models and the private Python environment.
+ */
+export function pluginDataDir(home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')) {
+  return path.join(home, 'realtime-subtitles')
+}
+
+/** The interpreter inside the plugin's private virtual environment. */
+export function venvPythonPath(venv = path.join(pluginDataDir(), 'venv')) {
+  return process.platform === 'win32' ? path.join(venv, 'Scripts', 'python.exe') : path.join(venv, 'bin', 'python')
+}
+
+/**
+ * The directory the Swift helpers are compiled into.
+ *
+ * The plugin directory is the first choice because a development install keeps
+ * the build next to the sources.  A release install may live in a read-only
+ * store, so the plugin's own data directory is the fallback.
+ */
+export function macHelperDir() {
+  const candidates = [MAC_HELPER_DIR, path.join(pluginDataDir(), 'build')]
+  for (const dir of candidates) {
+    try {
+      mkdirSync(dir, { recursive: true })
+      const probe = path.join(dir, '.write-probe')
+      writeFileSync(probe, '')
+      unlinkSync(probe)
+      return dir
+    } catch {
+      // try the next candidate
+    }
+  }
+  return ''
+}
+
+/**
+ * Build (or reuse) the Swift helpers that macOS needs.
+ *
+ * `soundcard` exposes loopback devices on Windows and Linux only; on macOS the
+ * system output can only be reached through a CoreAudio process tap.  The Tk
+ * overlay also cannot be click-through on macOS.  Both helpers are plain Swift
+ * files shipped with the plugin, so they are compiled on demand and reused
+ * afterwards.
+ *
+ * Returns a map of helper key to absolute binary path; a helper that cannot be
+ * built is simply missing from the result.
+ */
+export async function ensureMacHelpers(log = () => {}) {
+  if (process.platform !== 'darwin') return {}
+  const result = {}
+  const buildDir = macHelperDir()
+  if (!buildDir) {
+    log('mac helper directory is not writable')
+    return {}
+  }
+  const moduleCache = path.join(buildDir, 'modulecache')
+  for (const helper of MAC_HELPERS) {
+    const source = path.join(ENGINE_DIR, `${helper.name}.swift`)
+    const binary = path.join(buildDir, helper.name)
+    if (!existsSync(source)) continue
+    try {
+      const stale = !existsSync(binary) || statSync(source).mtimeMs > statSync(binary).mtimeMs
+      if (stale) {
+        mkdirSync(moduleCache, { recursive: true })
+        await new Promise((resolve, reject) => {
+          const compiler = spawn(
+            'xcrun',
+            ['swiftc', '-O', '-module-cache-path', moduleCache, '-o', binary, source],
+            { stdio: ['ignore', 'ignore', 'pipe'] },
+          )
+          let stderr = ''
+          compiler.stderr?.on('data', (chunk) => {
+            stderr += chunk.toString()
+          })
+          compiler.on('error', reject)
+          compiler.on('close', (code) => {
+            if (code === 0) {
+              resolve()
+              return
+            }
+            const tail = stderr
+              .trim()
+              .split('\n')
+              .filter((line) => line.trim() && !line.includes('warning:'))
+              .slice(-3)
+              .join(' / ')
+            reject(new Error(tail || `swiftc exited with ${code}`))
+          })
+        })
+        log(`built mac helper ${helper.name}`)
+      }
+      result[helper.key] = binary
+    } catch (error) {
+      log(`${helper.name} build failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return result
+}
+
+/**
+ * PEP 668 turns `pip install` on a system interpreter into a hard error.
+ *
+ * Homebrew and Debian both mark their Python as "externally managed", so the
+ * only place the recognition stack can live is a virtual environment.
+ */
+export function isExternallyManaged(output) {
+  return /externally[- ]managed|PEP 668|--break-system-packages/i.test(String(output || ''))
+}
+
+/**
+ * Does this CPython version have a ctranslate2 4.5.0 wheel?
+ *
+ * The pinned release ships wheels for CPython 3.8 – 3.12 only, so a 3.13+
+ * interpreter would have to build CTranslate2 from source and fail.
+ */
+export function hasCtranslateWheels(version) {
+  const match = /(\d+)\.(\d+)/.exec(String(version || ''))
+  if (!match) return false
+  if (Number(match[1]) !== 3) return false
+  const minor = Number(match[2])
+  return minor >= 8 && minor <= 12
+}
+
+/**
+ * The interpreters to try, most specific first.
+ *
+ * An explicit `pythonPath` and `DSH_REALTIME_PYTHON` always win. The private
+ * virtual environment comes next, so a machine that already has one never
+ * falls back to the protected system Python.
+ */
+export function pythonCandidates({
+  pythonPath = '',
+  env = process.env,
+  home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+  platform = process.platform,
+} = {}) {
+  const candidates = []
+  if (pythonPath) candidates.push(pythonPath)
+  if (env.DSH_REALTIME_PYTHON) candidates.push(env.DSH_REALTIME_PYTHON)
+  candidates.push(venvPythonPath(path.join(home, 'realtime-subtitles', 'venv')))
+  if (platform === 'win32') {
+    candidates.push(
+      path.join(env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python311', 'python.exe'),
+      path.join(env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
+      'D:\\Environment\\anaconda\\python.exe',
+      'C:\\ProgramData\\anaconda3\\python.exe',
+      'C:\\Python311\\python.exe',
+      'C:\\Python312\\python.exe',
+    )
+  } else {
+    candidates.push('/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3')
+  }
+  // On Windows `python` is the real interpreter and `python3` is often the
+  // Microsoft Store stub; on POSIX it is the other way round.
+  candidates.push(...(platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']))
+  return candidates
+}
+
+/** The last interesting line of a failed command. */
+function tailOf(output, limit = 400) {
+  const lines = String(output || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  return (lines[lines.length - 1] || '未知错误').slice(0, limit)
 }
 
 function cleanTranscript(raw, language) {
@@ -49,6 +324,11 @@ function cleanTranscript(raw, language) {
       .replace(/([「『【（])\s+/g, '$1')
   }
   return text.trim()
+}
+
+/** Map any configured value onto a supported source language (default: Japanese). */
+function normalizeSourceLanguage(value) {
+  return SOURCE_LANGUAGES.includes(value) ? value : 'ja'
 }
 
 function timestamp() {
@@ -90,19 +370,29 @@ export function apply(ctx, config = {}) {
   let stopping = false
   let pythonPath = ''
   let depsChecked = false
-  let transcribing = false
   let finalTranslationSlots = 0
   let partialTranslationSlots = 0
-  const transcriptionQueue = []
   const translationCache = new Map()
   const partialJobs = new Map()
+
+  // The term table lives next to the other plugin data so it survives a
+  // reinstall; `glossaryPath` in the plugin config overrides the location.
+  const dataDir = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'realtime-subtitles')
+  const glossaryPath = config.glossaryPath || path.join(dataDir, 'glossary.txt')
+  let glossary = { text: '', terms: [], errors: [] }
+
+  // A stale config (for example the removed `auto`) must not fail the plugin,
+  // but it must not pass silently either.
+  if (config.sourceLanguage !== undefined && !SOURCE_LANGUAGES.includes(config.sourceLanguage)) {
+    log(`unsupported sourceLanguage ${JSON.stringify(config.sourceLanguage)}; using ja`)
+  }
 
   const state = {
     running: false,
     phase: 'idle',
     message: '',
     error: null,
-    sourceLanguage: ['ja', 'en', 'auto'].includes(config.sourceLanguage) ? config.sourceLanguage : 'ja',
+    sourceLanguage: normalizeSourceLanguage(config.sourceLanguage),
     targetLanguage: TARGET_LANGUAGE,
     overlayVisible: config.overlay !== false,
     fontSize: clampNumber(config.fontSize, 18, 52, 30),
@@ -110,7 +400,6 @@ export function apply(ctx, config = {}) {
     opacity: 0.9,
     model: 'Whisper tiny drafts + base finals',
     asrDevice: 'cpu',
-    prepared: false,
     preparation: null,
     level: 0,
     speaking: false,
@@ -165,9 +454,40 @@ export function apply(ctx, config = {}) {
     state.phase = 'error'
     state.error = text || message || '未知错误'
     state.message = message
+    // The engine is gone: never leave the meter frozen at the last level.
+    state.speaking = false
+    state.level = 0
     log(`error: ${state.error}`)
     scheduleState()
   }
+
+  // ------------------------------------------------------------------ glossary
+  /**
+   * Read the term table from disk.
+   *
+   * A missing file is an empty table, not an error: the plugin must start on a
+   * fresh machine. A malformed line is kept as an error so the panel can show
+   * it, but the valid lines still work.
+   */
+  function loadGlossary() {
+    let text = ''
+    try {
+      text = readFileSync(glossaryPath, 'utf8')
+    } catch {
+      text = ''
+    }
+    const parsed = parseGlossary(text)
+    glossary = { text, terms: parsed.terms, errors: parsed.errors }
+    if (parsed.terms.length) log(`glossary loaded: ${parsed.terms.length} terms`)
+    if (parsed.errors.length) log(`glossary ignored ${parsed.errors.length} invalid lines`)
+    return glossary
+  }
+
+  function glossaryPayload() {
+    return { text: glossary.text, terms: glossary.terms, errors: glossary.errors }
+  }
+
+  loadGlossary()
 
   // ------------------------------------------------------------------ HTTP/SSE
   function json(response, status, value) {
@@ -188,7 +508,7 @@ export function apply(ctx, config = {}) {
       request.on('data', (chunk) => {
         size += chunk.length
         if (size > 1024 * 1024) {
-          reject(new Error('请求体过大'))
+          reject(new HttpError(413, '请求体过大'))
           request.destroy()
           return
         }
@@ -199,7 +519,7 @@ export function apply(ctx, config = {}) {
         try {
           resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
         } catch {
-          reject(new Error('请求格式无效'))
+          reject(new HttpError(400, '请求格式无效'))
         }
       })
       request.on('error', reject)
@@ -228,9 +548,16 @@ export function apply(ctx, config = {}) {
     if (request.method === 'POST' && sub === '/start') {
       const body = await readJson(request)
       const language = body.sourceLanguage ?? body.language
-      if (!['ja', 'en', 'auto'].includes(language)) throw new Error('不支持的源语言')
+      if (!SOURCE_LANGUAGES.includes(language)) throw new HttpError(400, '不支持的源语言')
+      // The engine is launched with one language, so switching means a restart:
+      // accepting it mid-run would translate with the new language while still
+      // recognising with the old one.
+      if ((state.running || starting) && language !== state.sourceLanguage) {
+        throw new HttpError(409, '识别进行中，请先停止再切换源语言')
+      }
       state.sourceLanguage = language
-      state.overlayVisible = body.overlayVisible !== false
+      // Keep the panel's current choice unless the caller states one explicitly.
+      if (typeof body.overlayVisible === 'boolean') state.overlayVisible = body.overlayVisible
       if (body.fontSize !== undefined) state.fontSize = clampNumber(body.fontSize, 18, 52, 30)
       if (body.position === 'top' || body.position === 'bottom') state.position = body.position
       if (state.running || starting) return json(response, 200, snapshot())
@@ -273,6 +600,36 @@ export function apply(ctx, config = {}) {
     if (request.method === 'GET' && sub === '/devices') {
       return json(response, 200, { devices: [] })
     }
+    if (request.method === 'GET' && sub === '/glossary') {
+      return json(response, 200, glossaryPayload())
+    }
+    if (request.method === 'POST' && sub === '/glossary') {
+      const body = await readJson(request)
+      if (typeof body.text !== 'string') {
+        return json(response, 400, { error: '请求格式无效', errors: [] })
+      }
+      if (Buffer.byteLength(body.text, 'utf8') > MAX_GLOSSARY_BYTES) {
+        return json(response, 413, { error: '术语表过大', errors: [] })
+      }
+      const parsed = parseGlossary(body.text)
+      // A broken table is never written to disk: the previous one keeps working.
+      if (parsed.errors.length) {
+        return json(response, 400, { error: '术语表格式有误', errors: parsed.errors })
+      }
+      try {
+        mkdirSync(path.dirname(glossaryPath), { recursive: true })
+        writeFileSync(glossaryPath, body.text, 'utf8')
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`glossary save failed: ${message}`)
+        return json(response, 500, { error: `保存术语表失败：${message}`, errors: [] })
+      }
+      glossary = { text: body.text, terms: parsed.terms, errors: [] }
+      log(`glossary saved: ${parsed.terms.length} terms`)
+      // A running engine paints the overlay, so it gets the new table at once.
+      sendEngine({ cmd: 'glossary', text: glossary.text })
+      return json(response, 200, glossaryPayload())
+    }
     return json(response, 404, { error: 'not-found' })
   }
 
@@ -282,7 +639,8 @@ export function apply(ctx, config = {}) {
     handler: (request, response) => {
       handle(request, response).catch((error) => {
         try {
-          json(response, 500, { error: error instanceof Error ? error.message : String(error) })
+          const status = error instanceof HttpError ? error.status : 500
+          json(response, status, { error: error instanceof Error ? error.message : String(error) })
         } catch {
           // response already settled
         }
@@ -293,31 +651,11 @@ export function apply(ctx, config = {}) {
   // ------------------------------------------------------------------ Python
   function findPython() {
     if (pythonPath) return pythonPath
-    if (config.pythonPath && existsSync(config.pythonPath)) return (pythonPath = config.pythonPath)
-    const candidates = []
-    if (process.env.DSH_REALTIME_PYTHON) candidates.push(process.env.DSH_REALTIME_PYTHON)
-    candidates.push(
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python311', 'python.exe'),
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
-      'D:\\Environment\\anaconda\\python.exe',
-      'C:\\ProgramData\\anaconda3\\python.exe',
-      'C:\\Python311\\python.exe',
-      'C:\\Python312\\python.exe',
-      'python',
-    )
-    for (const candidate of candidates) {
-      if (!candidate) continue
-      if (candidate === 'python') {
-        pythonPath = 'python'
-        return pythonPath
-      }
-      if (existsSync(candidate)) {
-        pythonPath = candidate
-        return pythonPath
-      }
+    for (const candidate of pythonCandidates({ pythonPath: config.pythonPath })) {
+      const resolved = resolveExecutable(candidate)
+      if (resolved) return (pythonPath = resolved)
     }
-    pythonPath = 'python'
-    return pythonPath
+    return null
   }
 
   function run(command, args, options = {}) {
@@ -337,12 +675,25 @@ export function apply(ctx, config = {}) {
       ps.stderr?.on('data', (chunk) => {
         if (stderr.length < 64 * 1024) stderr += chunk.toString('utf8')
       })
-      ps.on('error', reject)
+      // The kill timer must not outlive the child: an armed timer keeps the host
+      // event loop busy for the whole timeout (up to ten minutes after a pip run).
+      let timer = null
+      const clearTimer = () => {
+        if (!timer) return
+        clearTimeout(timer)
+        timer = null
+      }
+      ps.on('error', (error) => {
+        clearTimer()
+        reject(error)
+      })
       ps.on('close', (code) => {
+        clearTimer()
         resolve({ code, stdout, stderr, elapsed: Date.now() - started })
       })
       if (options.timeout) {
-        setTimeout(() => {
+        timer = setTimeout(() => {
+          timer = null
           try {
             ps.kill()
           } catch {
@@ -353,102 +704,168 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  async function ensurePythonDependencies() {
-    if (depsChecked) return
-    const python = findPython()
-    setPhase('preparing', '正在检查 Python 音频与识别组件…')
-    const check = await run(
+  /** Run the dependency probe against one interpreter. */
+  async function probeDependencies(python) {
+    const check = await run(python, ['-c', PYTHON_PROBE], { timeout: 30_000 })
+    return check.code === 0
+  }
+
+  /** Is this interpreter a virtual environment? (`--user` is invalid inside one.) */
+  async function isVirtualenv(python) {
+    const probe = await run(
       python,
-      ['-c', 'import soundcard, numpy, faster_whisper, ctranslate2; assert ctranslate2.__version__.startswith("4.5"); print("ok")'],
+      ['-c', 'import sys; print("1" if sys.prefix != sys.base_prefix else "0")'],
+      { timeout: 15_000 },
+    )
+    return !(probe.code === 0 && probe.stdout.trim() === '0')
+  }
+
+  /**
+   * Does this interpreter refuse every install because of PEP 668?
+   *
+   * The marker file next to the standard library answers it without touching
+   * the network; the pip dry-run covers the distributions that do not ship
+   * the marker.
+   */
+  async function isProtected(python) {
+    const marker = await run(
+      python,
+      [
+        '-c',
+        'import os,sysconfig; print("1" if os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else "0")',
+      ],
+      { timeout: 15_000 },
+    )
+    if (marker.code === 0 && marker.stdout.trim() === '1') return true
+    const pip = await run(
+      python,
+      ['-m', 'pip', 'install', '--dry-run', '--no-index', '--disable-pip-version-check', 'pip'],
       { timeout: 30_000 },
     )
-    if (check.code === 0) {
+    return isExternallyManaged(pip.stderr || pip.stdout)
+  }
+
+  /** Install one group of packages, retrying through a mirror after a network failure. */
+  async function pipInstall(python, packages, userFlag) {
+    const base = ['-m', 'pip', 'install', '--disable-pip-version-check']
+    const install = await run(python, [...base, ...userFlag, ...packages], { timeout: 600_000 })
+    if (install.code === 0) return { ok: true, output: '' }
+    const output = install.stderr || install.stdout
+    if (!NETWORK_FAILURE.test(output)) return { ok: false, output }
+    log('pip install failed on the default index, retrying through the mirror')
+    const mirrored = await run(python, [...base, '-i', PIP_MIRROR, ...userFlag, ...packages], {
+      timeout: 600_000,
+    })
+    return {
+      ok: mirrored.code === 0,
+      output: mirrored.code === 0 ? '' : mirrored.stderr || mirrored.stdout,
+    }
+  }
+
+  /** Install the recognition stack into one interpreter. */
+  async function installDependencies(python) {
+    const userFlag = (await isVirtualenv(python)) ? [] : ['--user']
+    const install = await pipInstall(python, PIP_PACKAGES, userFlag)
+    if (!install.ok) return install
+    // Optional extras improve the segmentation but must never fail the setup.
+    await pipInstall(python, OPTIONAL_PACKAGES, userFlag)
+    return { ok: true, output: '' }
+  }
+
+  /** Interpreters that can host the pinned wheels, best first. */
+  async function pickVenvBase(python) {
+    const candidates = [python]
+    for (const minor of ['12', '11', '10', '9', '8']) {
+      const resolved = resolveExecutable(`python3.${minor}`)
+      if (resolved && !candidates.includes(resolved)) candidates.push(resolved)
+    }
+    for (const candidate of candidates) {
+      const probe = await run(candidate, ['-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], {
+        timeout: 15_000,
+      })
+      if (probe.code !== 0) continue
+      const version = probe.stdout.trim()
+      if (!hasCtranslateWheels(version)) continue
+      return { path: candidate, version }
+    }
+    return null
+  }
+
+  /**
+   * Build the plugin's own virtual environment.
+   *
+   * A protected system interpreter cannot hold the recognition stack, and a
+   * 3.13+ interpreter cannot install the pinned wheels at all, so the
+   * environment is created with a CPython that has wheels for them.
+   */
+  async function provisionVirtualenv(python) {
+    const venv = path.join(pluginDataDir(), 'venv')
+    const target = venvPythonPath(venv)
+    if (existsSync(target)) return target
+    const base = await pickVenvBase(python)
+    if (!base) {
+      throw new Error(
+        '找不到可以安装识别组件的 Python：ctranslate2 4.5.0 只提供 CPython 3.8–3.12 的 wheel。' +
+          '请安装 Python 3.11 或 3.12，并在插件配置中设置 pythonPath。',
+      )
+    }
+    setPhase('preparing', `正在创建独立虚拟环境（Python ${base.version}）…`)
+    const created = await run(base.path, ['-m', 'venv', venv], { timeout: 180_000 })
+    if (created.code !== 0 || !existsSync(target)) {
+      throw new Error(`创建虚拟环境失败：${tailOf(created.stderr || created.stdout)}`)
+    }
+    log(`virtual environment created with ${base.path} (Python ${base.version})`)
+    return target
+  }
+
+  async function ensurePythonDependencies() {
+    if (depsChecked) return
+    let python = findPython()
+    if (!python) throw new Error(PYTHON_MISSING)
+    setPhase('preparing', '正在检查 Python 音频与识别组件…')
+    if (await probeDependencies(python)) {
       depsChecked = true
       return
     }
-    log(`python dependency check failed: ${check.stderr || check.stdout}`)
-    setPhase('preparing', '正在安装 Python 音频与识别组件（首次约 1–2 分钟）…')
-    const install = await run(
-      python,
-      [
-        '-m',
-        'pip',
-        'install',
-        '--disable-pip-version-check',
-        '--user',
-        'soundcard',
-        'faster-whisper==1.2.1',
-        'ctranslate2==4.5.0',
-      ],
-      { timeout: 600_000 },
-    )
-    if (install.code !== 0) {
-      throw new Error(`无法安装语音识别组件：${(install.stderr || install.stdout).slice(-800)}`)
+    log(`python dependency check failed for ${python}`)
+    if (!(await isProtected(python))) {
+      setPhase('preparing', '正在安装 Python 音频与识别组件（首次约 1–2 分钟）…')
+      const install = await installDependencies(python)
+      if (install.ok) {
+        if (await probeDependencies(python)) {
+          depsChecked = true
+          return
+        }
+        throw new Error('语音识别组件安装后仍无法导入 faster-whisper / ctranslate2 4.5')
+      }
+      if (!isExternallyManaged(install.output)) {
+        throw new Error(describePipFailure(install.output, python))
+      }
     }
-    const recheck = await run(
-      python,
-      ['-c', 'import soundcard, numpy, faster_whisper, ctranslate2; assert ctranslate2.__version__.startswith("4.5"); print("ok")'],
-      { timeout: 30_000 },
-    )
-    if (recheck.code !== 0) throw new Error('语音识别组件安装后仍无法导入 faster-whisper / ctranslate2 4.5')
+    // PEP 668: this interpreter refuses every install. Use the plugin's own
+    // virtual environment instead of leaving the user with a dead end.
+    setPhase('preparing', '系统 Python 受保护，正在创建独立虚拟环境…')
+    const venvPython = await provisionVirtualenv(python)
+    pythonPath = venvPython
+    python = venvPython
+    if (await probeDependencies(python)) {
+      depsChecked = true
+      return
+    }
+    setPhase('preparing', '正在安装 Python 音频与识别组件（首次约 1–2 分钟）…')
+    const install = await installDependencies(python)
+    if (!install.ok) {
+      throw new Error(describePipFailure(install.output, python))
+    }
+    if (!(await probeDependencies(python))) {
+      throw new Error('语音识别组件安装后仍无法导入 faster-whisper / ctranslate2 4.5')
+    }
     depsChecked = true
   }
 
   function asrModelDirectory(size) {
     const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
     return path.join(home, 'realtime-subtitles', 'faster-whisper', size)
-  }
-
-  async function prepareSpeech() {
-    const stt = ctx.speechToText
-    const provider = stt.listProviders().find((item) => item.id === PROVIDER_ID)
-    if (!provider) throw new Error('本地语音识别服务未启用（sensevoice-local）')
-    state.model = provider.name || 'SenseVoiceSmall'
-    const phase = provider.preparation?.phase
-    if (phase === 'ready' || phase === 'standby') {
-      state.prepared = true
-      state.preparation = provider.preparation ?? null
-      return
-    }
-
-    setPhase('preparing', '首次使用需要下载本地语音模型（约 239 MB）…')
-    try {
-      stt.prepare(PROVIDER_ID)
-    } catch (error) {
-      if (!/already|prepar/i.test(String(error?.message))) throw error
-    }
-
-    const deadline = Date.now() + 20 * 60 * 1000
-    let lastPhase = ''
-    while (Date.now() < deadline) {
-      if (lifetime.signal.aborted) throw new Error('已取消')
-      const current = stt.snapshot().providers.find((item) => item.id === PROVIDER_ID)
-      const prep = current?.preparation ?? null
-      state.preparation = prep
-      if (prep?.phase && prep.phase !== lastPhase) {
-        lastPhase = prep.phase
-        log(`speech preparation: ${prep.phase}`)
-      }
-      if (prep?.phase === 'ready' || prep?.phase === 'standby') {
-        state.prepared = true
-        scheduleState()
-        return
-      }
-      if (prep?.phase === 'failed' || prep?.phase === 'cancelled') {
-        throw new Error(prep.message || '本地语音模型准备失败')
-      }
-      if (prep?.phase === 'downloading' && prep.totalBytes) {
-        const percent = Math.round((prep.completedBytes / prep.totalBytes) * 100)
-        state.message = `正在下载 ${prep.resource || '语音模型'}… ${percent}%`
-      } else if (prep?.phase === 'verifying') {
-        state.message = '正在校验语音模型…'
-      } else if (prep?.phase === 'loading') {
-        state.message = '正在加载语音模型…'
-      }
-      scheduleState()
-      await sleep(500)
-    }
-    throw new Error('本地语音模型准备超时')
   }
 
   function sendEngine(payload) {
@@ -509,6 +926,8 @@ export function apply(ctx, config = {}) {
           position: state.position,
           opacity: state.opacity,
         })
+        // The engine paints the overlay, so it needs the term table too.
+        sendEngine({ cmd: 'glossary', text: glossary.text })
         break
       case 'audio-device':
         state.device = event.name || state.device
@@ -555,9 +974,6 @@ export function apply(ctx, config = {}) {
           // ignore
         }
         break
-      case 'chunk':
-        enqueueChunk(event)
-        break
       case 'overlay-error':
         state.overlayVisible = false
         state.error = event.message ? `桌面悬浮字幕不可用：${event.message}` : '桌面悬浮字幕不可用'
@@ -575,79 +991,6 @@ export function apply(ctx, config = {}) {
       default:
         break
     }
-  }
-
-  function enqueueChunk(chunk) {
-    if (chunk.final) {
-      // A final result is more valuable than any draft. Drop queued drafts and
-      // place the final after other finals so segment order stays intact.
-      for (let index = transcriptionQueue.length - 1; index >= 0; index -= 1) {
-        if (!transcriptionQueue[index].final) transcriptionQueue.splice(index, 1)
-      }
-      transcriptionQueue.push(chunk)
-    } else {
-      // Keep at most one queued draft, and only the newest one for this stretch
-      // of speech. Drafts must never delay a final recognition.
-      for (let index = transcriptionQueue.length - 1; index >= 0; index -= 1) {
-        const item = transcriptionQueue[index]
-        if (!item.final && item.segmentId <= chunk.segmentId) transcriptionQueue.splice(index, 1)
-      }
-      transcriptionQueue.push(chunk)
-    }
-    while (transcriptionQueue.length > MAX_QUEUE) {
-      const draftIndex = transcriptionQueue.findIndex((item) => !item.final)
-      if (draftIndex >= 0) transcriptionQueue.splice(draftIndex, 1)
-      else transcriptionQueue.shift()
-    }
-    drainTranscription()
-  }
-
-  async function drainTranscription() {
-    if (transcribing) return
-    transcribing = true
-    try {
-      while (transcriptionQueue.length > 0) {
-        const chunk = transcriptionQueue.shift()
-        if (lifetime.signal.aborted) continue
-        if (chunk.final && chunk.segmentId < state.lastFinalSegment) continue
-        if (!chunk.final && chunk.segmentId < state.lastFinalSegment) continue
-        try {
-          const startedAt = Date.now()
-          const transcript = await transcribe(chunk)
-          if (lifetime.signal.aborted) continue
-          if (chunk.final) {
-            log(
-              `asr seg=${chunk.segmentId} final audio=${chunk.durationMs ?? 0}ms ` +
-                `took=${Date.now() - startedAt}ms chars=${transcript.length}`,
-            )
-            await acceptFinal(chunk, transcript)
-          } else {
-            acceptPartial(chunk, transcript)
-          }
-        } catch (error) {
-          if (!lifetime.signal.aborted) {
-            log(`transcription failed: ${error instanceof Error ? error.message : String(error)}`)
-            state.error = error instanceof Error ? error.message : String(error)
-            scheduleState()
-          }
-        }
-      }
-    } finally {
-      transcribing = false
-      if (transcriptionQueue.length > 0) drainTranscription()
-    }
-  }
-
-  async function transcribe(chunk) {
-    const audio = Buffer.from(chunk.audio, 'base64')
-    const bytes = new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength)
-    const spec = ctx.speechToText.resolve({
-      audio: bytes,
-      language: chunk.language || state.sourceLanguage,
-      providerId: PROVIDER_ID,
-    })
-    const result = await ctx.speechToText.transcribe(spec, lifetime.signal)
-    return cleanTranscript(result, chunk.language || state.sourceLanguage)
   }
 
   function acceptPartial(chunk, transcript) {
@@ -728,13 +1071,16 @@ export function apply(ctx, config = {}) {
       .then((translated) => {
         if (lifetime.signal.aborted || job.id <= state.lastFinalSegment) return
         if (!translated) return
-        job.lastTranslation = translated
+        // The panel shows the corrected wording; the engine applies the same
+        // table itself, so it receives the untouched translation.
+        const shown = applyGlossary(translated, glossary.terms)
+        job.lastTranslation = shown
         const currentTranslation = state.pending?.segmentId === job.id ? state.pending.translation || '' : ''
         // Keep the draft growing instead of flickering between shorter and longer
         // guesses from the tiny model.  The final base-model translation replaces it.
-        if (translated.length < currentTranslation.length) return
+        if (shown.length < currentTranslation.length) return
         if (state.pending?.segmentId === job.id) {
-          state.pending = { ...state.pending, translation: translated, at: timestamp() }
+          state.pending = { ...state.pending, translation: shown, at: timestamp() }
           scheduleState()
         }
         sendEngine({ cmd: 'subtitle', translation: translated, source: text, partial: true })
@@ -769,13 +1115,16 @@ export function apply(ctx, config = {}) {
     try {
       const startedAt = Date.now()
       const translated = await translateText(segment.source, state.sourceLanguage, { timeout: 12000 })
-      const text = translated || segment.source
+      if (lifetime.signal.aborted) return
+      // The Web panel shows the corrected wording, the overlay gets the raw
+      // translation and applies the same term table in the engine.
+      const text = translated ? applyGlossary(translated, glossary.terms) : segment.source
       segment.translation = text
       segment.status = translated ? 'done' : 'source'
       scheduleState()
       sendEngine({
         cmd: 'subtitle',
-        translation: text,
+        translation: translated,
         source: segment.source,
       })
       log(`translated seg=${segment.segmentId} took=${Date.now() - startedAt}ms chars=${text.length}`)
@@ -785,9 +1134,12 @@ export function apply(ctx, config = {}) {
   }
 
   async function translateText(text, sourceLanguage, options = {}) {
+    if (lifetime.signal.aborted) return ''
     const key = `${sourceLanguage}\u0000${text}`
-    if (translationCache.has(key)) return translationCache.get(key)
-    const source = sourceLanguage === 'auto' ? undefined : sourceLanguage
+    // The cache keeps the untouched translation; the term table is applied by
+    // whoever shows the line, so editing the glossary needs no cache flush.
+    const cached = translationCache.get(key)
+    if (cached !== undefined) return cached
     const timeout = options.timeout ?? 12_000
 
     const translator = ctx.get('translator')
@@ -796,8 +1148,8 @@ export function apply(ctx, config = {}) {
         try {
           const spec = translator.resolve({
             text,
+            sourceLanguage,
             targetLanguage: TARGET_LANGUAGE,
-            ...(source ? { sourceLanguage: source } : {}),
             provider,
           })
           const providerTimeout = provider === 'google' ? Math.min(4_500, timeout) : timeout
@@ -813,7 +1165,7 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    const fallback = await llmTranslate(text, source)
+    const fallback = await llmTranslate(text, sourceLanguage)
     if (fallback) {
       rememberTranslation(key, fallback)
       return fallback
@@ -837,24 +1189,15 @@ export function apply(ctx, config = {}) {
         model: selection.model,
         temperature: 0,
         maxTokens: 512,
+        system: buildTranslationSystemPrompt(TRANSLATION_SYSTEM_PROMPT, glossary.terms),
+        signal: lifetime.signal,
         messages: [
-          {
-            role: 'system',
-            content: [
-              {
-                type: 'text',
-                text:
-                  'You translate live video subtitles into Simplified Chinese. Return only the translation, ' +
-                  'without quotes, explanations or speaker labels. Keep the tone natural and concise.',
-              },
-            ],
-          },
           {
             role: 'user',
             content: [
               {
                 type: 'text',
-                text: `${sourceLanguage === 'ja' ? 'Japanese' : sourceLanguage === 'en' ? 'English' : 'The source language'} subtitle:\n${text}`,
+                text: `${sourceLanguage === 'en' ? 'English' : 'Japanese'} subtitle:\n${text}`,
               },
             ],
           },
@@ -862,9 +1205,7 @@ export function apply(ctx, config = {}) {
       })
       for await (const chunk of stream) {
         if (chunk.type === 'text-delta') output += chunk.text
-        if (chunk.type === 'finish' && chunk.kind !== 'stop' && chunk.kind !== undefined) {
-          throw new Error(chunk.failure?.message || `翻译模型结束：${chunk.kind}`)
-        }
+        if (chunk.type === 'finish') assertStreamFinished(chunk)
       }
       return output.trim()
     } catch (error) {
@@ -879,7 +1220,6 @@ export function apply(ctx, config = {}) {
     starting = true
     stopping = false
     lifetime = new AbortController()
-    transcriptionQueue.length = 0
     state.segments = []
     state.pending = null
     state.level = 0
@@ -891,7 +1231,10 @@ export function apply(ctx, config = {}) {
     try {
       await ensurePythonDependencies()
       if (lifetime.signal.aborted) return
+      const helpers = await ensureMacHelpers(log)
+      if (lifetime.signal.aborted) return
       const python = findPython()
+      if (!python) throw new Error(PYTHON_MISSING)
       const args = [
         '-u',
         ENGINE,
@@ -917,6 +1260,13 @@ export function apply(ctx, config = {}) {
         config.asrDevice === 'cuda' ? 'float16' : 'int8',
       ]
       if (config.device) args.push('--device', config.device)
+      // macOS only: the CoreAudio tap captures the system output, the native
+      // helper renders the click-through subtitle window.
+      if (helpers.tap) args.push('--tap-binary', helpers.tap)
+      if (helpers.overlay) args.push('--overlay-binary', helpers.overlay)
+      // The engine reads the term table at startup; the Host also pushes it
+      // when the table is edited while the engine runs.
+      args.push('--glossary', glossaryPath)
       const generation = ++childGeneration
       child = spawn(python, args, {
         windowsHide: true,
@@ -954,7 +1304,6 @@ export function apply(ctx, config = {}) {
     if (stopping) return
     stopping = true
     lifetime.abort(new Error('subtitles stopped'))
-    transcriptionQueue.length = 0
     const instance = child
     child = null
     childGeneration += 1
@@ -980,13 +1329,6 @@ export function apply(ctx, config = {}) {
         }
       }
     }
-    if (starting || (state.preparation && !['ready', 'standby'].includes(state.preparation.phase))) {
-      try {
-        await ctx.speechToText.cancelPreparation(PROVIDER_ID)
-      } catch {
-        // ignore
-      }
-    }
     state.running = false
     state.speaking = false
     state.level = 0
@@ -1000,6 +1342,12 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     stopping = true
     childGeneration += 1
+    // In-flight translations must not keep calling the model after shutdown.
+    try {
+      lifetime.abort(new Error('subtitles plugin disposed'))
+    } catch {
+      // ignore
+    }
     try {
       if (stateTimer) clearTimeout(stateTimer)
     } catch {
