@@ -33,7 +33,28 @@ const TARGET_LANGUAGE = 'zh-CN'
 // guess on every ~360 ms draft window, which costs latency and flips between
 // Japanese and English on short clips.
 const SOURCE_LANGUAGES = ['ja', 'en']
+// Where a subtitle line can come from. `bing` and `google` are the Harness
+// translator's anonymous routes; `llm` is the session's default model and the
+// only engine whose prompt carries the term table.
+const TRANSLATION_ENGINES = ['bing', 'google', 'llm']
+// A preset is an ordered chain: engines are tried in turn until one returns
+// text. `auto` splits the work: drafts go to the fast route so the preview keeps
+// up with speech, finals go to the model first, because the final is the line
+// that stays on screen and a literal machine translation reads badly. A preset
+// without a `draftChain` uses its chain for both.
+const TRANSLATION_PRESETS = {
+  auto: { chain: ['llm', 'bing', 'google'], draftChain: ['bing'] },
+  bing: { chain: ['bing'] },
+  google: { chain: ['google'] },
+  llm: { chain: ['llm'] },
+  'llm-bing': { chain: ['llm', 'bing'] },
+  'bing-llm': { chain: ['bing', 'llm'] },
+}
+const DEFAULT_TRANSLATION_ENGINE = 'auto'
 const MAX_SEGMENTS = 80
+// The line being translated plus the three before it, which is what the model
+// reads as context.
+const RECENT_FINALS = 4
 const MAX_GLOSSARY_BYTES = 64 * 1024
 const PYTHON_MISSING =
   '未找到可用的 Python（需要 Python 3.10+）。请安装 Python，或在插件配置中设置 pythonPath，或设置环境变量 DSH_REALTIME_PYTHON。'
@@ -47,9 +68,22 @@ const OPTIONAL_PACKAGES = ['webrtcvad-wheels']
 // stall, so a failed install is retried through a mirror.
 const PIP_MIRROR = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 const NETWORK_FAILURE = /timed out|timeout|connection|network|temporary failure|ssl|proxy|resolve|read error/i
-const TRANSLATION_SYSTEM_PROMPT =
-  'You translate live video subtitles into Simplified Chinese. Return only the translation, ' +
-  'without quotes, explanations or speaker labels. Keep the tone natural and concise.'
+// The model is the only engine that can be told how to write, so its prompt
+// carries the house style: a literal rendering of Japanese or English reads
+// badly in Chinese, which is what the anonymous routes produce.
+const TRANSLATION_SYSTEM_PROMPT = [
+  '你是专业的影视字幕译者，把视频里的日语或英语台词翻译成简体中文，译文会直接显示在屏幕上。',
+  '',
+  '翻译要求：',
+  '- 意译优先：按中文母语者说话的习惯来写，不逐词直译，不照搬原文语序。',
+  '- 敬语和委婉说法转成中文里自然的礼貌表达，不要译成「您」「请允许我」「我将要」这类生硬的书面语。',
+  '- 中文常省略主语和代词，原文里的「あなた」「彼」「彼女」「you」不必逐个译出。',
+  '- 口语、语气词、玩笑和俚语保留语气；习语和比喻译出意思，不译字面。',
+  '- 人名、地名、作品名和专有名词用通行译名；术语对照表里的词必须按表译出。',
+  '- 译文简短，一行尽量不超过 20 个字。',
+  '- 原文有错字或识别错误时，按上下文猜出说话人真正想说的意思再译。',
+  '- 只输出译文，不加引号、书名号、解释或说话人标记；用中文全角标点。',
+].join('\n')
 
 export const name = 'realtime-subtitles'
 export const inject = ['webServer']
@@ -331,6 +365,22 @@ function normalizeSourceLanguage(value) {
   return SOURCE_LANGUAGES.includes(value) ? value : 'ja'
 }
 
+/**
+ * Map a configured engine onto a chain of engines, or `null` when it names
+ * nothing supported. A preset id (`auto`, `llm-bing`, …) selects a ready-made
+ * chain; an array of engine ids is a custom chain, reported as `custom`.
+ */
+function resolveTranslationChain(value) {
+  if (typeof value === 'string' && Object.hasOwn(TRANSLATION_PRESETS, value)) {
+    const preset = TRANSLATION_PRESETS[value]
+    return { id: value, chain: preset.chain.slice(), draftChain: (preset.draftChain ?? preset.chain).slice() }
+  }
+  if (Array.isArray(value) && value.length > 0 && value.every((engine) => TRANSLATION_ENGINES.includes(engine))) {
+    return { id: 'custom', chain: value.slice(), draftChain: value.slice() }
+  }
+  return null
+}
+
 function timestamp() {
   return Date.now()
 }
@@ -374,6 +424,10 @@ export function apply(ctx, config = {}) {
   let partialTranslationSlots = 0
   const translationCache = new Map()
   const partialJobs = new Map()
+  // The last few finalized lines: the model reads them to keep names, forms of
+  // address and the thread of a conversation consistent from line to line.
+  const recentFinals = []
+  let missingTranslatorLogged = false
 
   // The term table lives next to the other plugin data so it survives a
   // reinstall; `glossaryPath` in the plugin config overrides the location.
@@ -386,6 +440,11 @@ export function apply(ctx, config = {}) {
   if (config.sourceLanguage !== undefined && !SOURCE_LANGUAGES.includes(config.sourceLanguage)) {
     log(`unsupported sourceLanguage ${JSON.stringify(config.sourceLanguage)}; using ja`)
   }
+  const configuredEngine = resolveTranslationChain(config.translationEngine)
+  if (config.translationEngine !== undefined && !configuredEngine) {
+    log(`unsupported translationEngine ${JSON.stringify(config.translationEngine)}; using ${DEFAULT_TRANSLATION_ENGINE}`)
+  }
+  const initialEngine = configuredEngine ?? resolveTranslationChain(DEFAULT_TRANSLATION_ENGINE)
 
   const state = {
     running: false,
@@ -394,6 +453,9 @@ export function apply(ctx, config = {}) {
     error: null,
     sourceLanguage: normalizeSourceLanguage(config.sourceLanguage),
     targetLanguage: TARGET_LANGUAGE,
+    translationEngine: initialEngine.id,
+    translationChain: initialEngine.chain,
+    draftTranslationChain: initialEngine.draftChain,
     overlayVisible: config.overlay !== false,
     fontSize: clampNumber(config.fontSize, 18, 52, 30),
     position: config.position === 'top' ? 'top' : 'bottom',
@@ -416,6 +478,8 @@ export function apply(ctx, config = {}) {
   function snapshot() {
     return {
       ...state,
+      translationChain: state.translationChain.slice(),
+      draftTranslationChain: state.draftTranslationChain.slice(),
       segments: state.segments.slice(),
       preparation: state.preparation ? { ...state.preparation } : null,
       pending: state.pending ? { ...state.pending } : null,
@@ -565,6 +629,21 @@ export function apply(ctx, config = {}) {
         log(`background start failed: ${error instanceof Error ? error.message : String(error)}`)
         setError(error, '启动失败')
       })
+      return json(response, 200, snapshot())
+    }
+    if (request.method === 'POST' && sub === '/translation-engine') {
+      const body = await readJson(request)
+      const engine = resolveTranslationChain(body.engine)
+      // The panel only offers presets; a custom chain stays a config-only choice.
+      if (typeof body.engine !== 'string' || !engine) throw new HttpError(400, '不支持的翻译引擎')
+      // Switching mid-run is fine: every line reads the current chain.
+      state.translationEngine = engine.id
+      state.translationChain = engine.chain
+      state.draftTranslationChain = engine.draftChain
+      scheduleState()
+      const drafts = engine.draftChain.join(' > ')
+      const split = drafts === engine.chain.join(' > ') ? '' : `; drafts ${drafts}`
+      log(`translation engine set to ${engine.id} (${engine.chain.join(' > ')}${split})`)
       return json(response, 200, snapshot())
     }
     if (request.method === 'POST' && sub === '/stop') {
@@ -1028,6 +1107,9 @@ export function apply(ctx, config = {}) {
     }
     state.segments.push(segment)
     if (state.segments.length > MAX_SEGMENTS) state.segments.splice(0, state.segments.length - MAX_SEGMENTS)
+    // Kept by reference: a later line sees this one's translation once it lands.
+    recentFinals.push(segment)
+    if (recentFinals.length > RECENT_FINALS) recentFinals.splice(0, recentFinals.length - RECENT_FINALS)
     scheduleState()
     translateSegment(segment).catch((error) => {
       segment.status = 'error'
@@ -1067,7 +1149,7 @@ export function apply(ctx, config = {}) {
     const text = job.latestText
     job.lastText = text
     const startedAt = Date.now()
-    translateText(text, state.sourceLanguage, { timeout: 3500 })
+    translateText(text, state.sourceLanguage, { timeout: 3500, draft: true })
       .then((translated) => {
         if (lifetime.signal.aborted || job.id <= state.lastFinalSegment) return
         if (!translated) return
@@ -1114,7 +1196,10 @@ export function apply(ctx, config = {}) {
     finalTranslationSlots += 1
     try {
       const startedAt = Date.now()
-      const translated = await translateText(segment.source, state.sourceLanguage, { timeout: 12000 })
+      const translated = await translateText(segment.source, state.sourceLanguage, {
+        timeout: 12000,
+        context: recentFinals.filter((item) => item !== segment),
+      })
       if (lifetime.signal.aborted) return
       // The Web panel shows the corrected wording, the overlay gets the raw
       // translation and applies the same term table in the engine.
@@ -1135,42 +1220,74 @@ export function apply(ctx, config = {}) {
 
   async function translateText(text, sourceLanguage, options = {}) {
     if (lifetime.signal.aborted) return ''
-    const key = `${sourceLanguage}\u0000${text}`
+    // The chain is read per call, so the panel can switch engines mid-run.
+    // `auto` gives drafts and finals different chains; other presets share one.
+    const chain = options.draft ? state.draftTranslationChain : state.translationChain
+    const timeout = options.timeout ?? 12_000
+    const selection = chain.includes('llm') ? currentModelSelection() : null
+    // The key carries the chain and the model, so a line another engine
+    // produced is never served after a switch.
+    const model = selection?.provider && selection?.model ? `${selection.provider}/${selection.model}` : ''
+    const key = `${chain.join('>')}\u0000${model}\u0000${sourceLanguage}\u0000${text}`
     // The cache keeps the untouched translation; the term table is applied by
     // whoever shows the line, so editing the glossary needs no cache flush.
     const cached = translationCache.get(key)
     if (cached !== undefined) return cached
-    const timeout = options.timeout ?? 12_000
 
-    const translator = ctx.get('translator')
-    if (translator) {
-      for (const provider of ['bing', 'google']) {
-        try {
-          const spec = translator.resolve({
-            text,
-            sourceLanguage,
-            targetLanguage: TARGET_LANGUAGE,
-            provider,
-          })
-          const providerTimeout = provider === 'google' ? Math.min(4_500, timeout) : timeout
-          const result = await translator.translate(spec, AbortSignal.timeout(providerTimeout))
-          const value = String(result ?? '').trim()
-          if (value) {
-            rememberTranslation(key, value)
-            return value
-          }
-        } catch (error) {
-          log(`translator ${provider} failed: ${error instanceof Error ? error.message : String(error)}`)
+    for (const [index, engine] of chain.entries()) {
+      const startedAt = Date.now()
+      try {
+        const value = await runTranslationEngine(engine, {
+          text,
+          sourceLanguage,
+          timeout,
+          selection,
+          context: options.context ?? [],
+          // An engine with another one behind it must leave time for that one.
+          signal: index < chain.length - 1 ? AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]) : lifetime.signal,
+        })
+        if (value) {
+          rememberTranslation(key, value)
+          log(`translation engine=${engine} took=${Date.now() - startedAt}ms chars=${value.length}`)
+          return value
         }
+      } catch (error) {
+        log(`translator ${engine} failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-
-    const fallback = await llmTranslate(text, sourceLanguage)
-    if (fallback) {
-      rememberTranslation(key, fallback)
-      return fallback
-    }
     return ''
+  }
+
+  function currentModelSelection() {
+    try {
+      return ctx.get('agentDefaultModel')?.currentSelection?.() ?? null
+    } catch (error) {
+      log(`model selection failed: ${error instanceof Error ? error.message : String(error)}`)
+      return null
+    }
+  }
+
+  /** One engine's attempt at a line; an empty string means "ask the next one". */
+  async function runTranslationEngine(engine, { text, sourceLanguage, timeout, selection, context, signal }) {
+    if (engine === 'llm') return llmTranslate(text, sourceLanguage, selection, signal, context)
+    const translator = ctx.get('translator')
+    if (!translator) {
+      // Say it once: a missing service would otherwise log on every line.
+      if (!missingTranslatorLogged) {
+        missingTranslatorLogged = true
+        log('translator service unavailable; bing and google engines are skipped')
+      }
+      return ''
+    }
+    const spec = translator.resolve({
+      text,
+      sourceLanguage,
+      targetLanguage: TARGET_LANGUAGE,
+      provider: engine,
+    })
+    const providerTimeout = engine === 'google' ? Math.min(4_500, timeout) : timeout
+    const result = await translator.translate(spec, AbortSignal.timeout(providerTimeout))
+    return String(result ?? '').trim()
   }
 
   function rememberTranslation(key, value) {
@@ -1178,10 +1295,20 @@ export function apply(ctx, config = {}) {
     translationCache.set(key, value)
   }
 
-  async function llmTranslate(text, sourceLanguage) {
+  async function llmTranslate(text, sourceLanguage, selection, signal = lifetime.signal, context = []) {
     const llm = ctx.get('llm')
-    const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
     if (!llm || !selection?.provider || !selection?.model) return ''
+    // A line alone loses who is being talked about and how formal the speaker
+    // is; the lines before it carry that, so they go in as reference only.
+    const parts = []
+    if (context.length > 0) {
+      parts.push('前文（只作参考，不要翻译）：')
+      for (const item of context) {
+        parts.push(item.translation ? `${item.source} → ${item.translation}` : item.source)
+      }
+      parts.push('')
+    }
+    parts.push(`${sourceLanguage === 'en' ? 'English' : 'Japanese'} subtitle:\n${text}`)
     try {
       let output = ''
       const stream = llm.stream({
@@ -1190,14 +1317,14 @@ export function apply(ctx, config = {}) {
         temperature: 0,
         maxTokens: 512,
         system: buildTranslationSystemPrompt(TRANSLATION_SYSTEM_PROMPT, glossary.terms),
-        signal: lifetime.signal,
+        signal,
         messages: [
           {
             role: 'user',
             content: [
               {
                 type: 'text',
-                text: `${sourceLanguage === 'en' ? 'English' : 'Japanese'} subtitle:\n${text}`,
+                text: parts.join('\n'),
               },
             ],
           },
@@ -1222,6 +1349,7 @@ export function apply(ctx, config = {}) {
     lifetime = new AbortController()
     state.segments = []
     state.pending = null
+    recentFinals.length = 0
     state.level = 0
     state.speaking = false
     state.error = null

@@ -78,6 +78,10 @@ emit({ type: 'level', level: 0.42 })
 emit({ type: 'speech', speaking: true })
 if (mode === 'crash') {
   setTimeout(() => process.exit(1), 120)
+} else if (mode === 'two-lines') {
+  // Two finals that differ, so the second one is not served from the cache.
+  setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: '田中さんは来ない', final: true, language: 'ja', durationMs: 900, asrMs: 9 }), 20)
+  setTimeout(() => emit({ type: 'transcript', segmentId: 2, text: '彼は忙しいそうだ', final: true, language: 'ja', durationMs: 800, asrMs: 9 }), 40)
 } else {
   setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: 'こんにちは', final: false, language: 'ja', asrMs: 5 }), 20)
   setTimeout(() => emit({ type: 'transcript', segmentId: 1, text: 'こんにちは世界', final: true, language: 'ja', durationMs: 900, asrMs: 9 }), 40)
@@ -350,9 +354,11 @@ test('a failed LLM stream is never shown or cached', { skip: SKIP }, async (t) =
     assert.equal(segment.status, 'source')
     assert.equal(segment.translation, 'こんにちは世界')
   }
-  // Draft + two finals: the failed translation must not have been cached.
-  assert.equal(streamCalls.length, 3)
+  // Two finals, and the failed translation must not have been cached. The draft
+  // stays on the fast route under `auto`, so it never asks the model.
+  assert.equal(streamCalls.length, 2)
   assert.match(harness.pluginLogText(), /llm translation failed: upstream exploded/)
+  assert.match(harness.pluginLogText(), /translator service unavailable/)
   const shown = harness.engineCommands().filter((command) => command.cmd === 'subtitle')
   assert.equal(
     shown.some((command) => command.translation === '半句译文'),
@@ -530,6 +536,200 @@ test('switching the language needs a stop first', { skip: SKIP }, async (t) => {
   assert.equal(restarted.status, 200)
   assert.equal(restarted.body.sourceLanguage, 'en')
   await waitFor(async () => (await harness.state()).running, 'the engine to restart')
+})
+
+const stubLlm = (streamCalls, text) => ({
+  llm: {
+    stream: (options) => {
+      streamCalls.push(options)
+      return (async function* () {
+        yield { type: 'text-delta', text }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  },
+  agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
+})
+
+const translatedState = async (harness, label) =>
+  waitFor(async () => {
+    const current = await harness.state()
+    return current.segments.length === 2 && current.segments.every((segment) => segment.status === 'done') ? current : null
+  }, label)
+
+test('auto previews drafts on the fast route and sends finals to the model', { skip: SKIP }, async (t) => {
+  const providers = []
+  const streamCalls = []
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async (spec) => {
+        providers.push(spec.text)
+        return '必应译文'
+      }),
+      ...stubLlm(streamCalls, '模型译文'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.deepEqual(initial.translationChain, ['llm', 'bing', 'google'])
+  assert.deepEqual(initial.draftTranslationChain, ['bing'])
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['模型译文', '模型译文'],
+  )
+  // Only the draft went to Bing; the repeated final came from the cache.
+  assert.deepEqual(providers, ['こんにちは'])
+  assert.equal(streamCalls.length, 1)
+  // The model is told how to write, not just what to translate.
+  assert.match(streamCalls[0].system, /意译优先/)
+})
+
+test('the model sees the lines before the one it translates', { skip: SKIP }, async (t) => {
+  const streamCalls = []
+  const harness = await createHarness({ mode: 'two-lines', services: stubLlm(streamCalls, '模型译文') })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await translatedState(harness, 'both segments to be translated')
+
+  const promptOf = (call) => call.messages[0].content[0].text
+  assert.equal(streamCalls.length, 2)
+  // The first line has nothing before it; the second one reads the first.
+  assert.equal(promptOf(streamCalls[0]), 'Japanese subtitle:\n田中さんは来ない')
+  assert.match(
+    promptOf(streamCalls[1]),
+    /前文（只作参考，不要翻译）：\n田中さんは来ない( → 模型译文)?\n\nJapanese subtitle:\n彼は忙しいそうだ/,
+  )
+})
+
+test('a configured engine pins the translation to one provider', { skip: SKIP }, async (t) => {
+  const providers = []
+  const streamCalls = []
+  const harness = await createHarness({
+    config: { translationEngine: 'bing' },
+    services: {
+      translator: stubTranslator(async (spec) => {
+        providers.push(spec.provider)
+        return '你好世界'
+      }),
+      ...stubLlm(streamCalls, '模型译文'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.equal(initial.translationEngine, 'bing')
+  assert.deepEqual(initial.translationChain, ['bing'])
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['你好世界', '你好世界'],
+  )
+  assert.deepEqual(providers, ['bing', 'bing'])
+  // A pinned engine has nothing behind it, so the model is never asked.
+  assert.equal(streamCalls.length, 0)
+})
+
+test('a custom chain falls through to the next engine and skips the others', { skip: SKIP }, async (t) => {
+  const providers = []
+  const streamCalls = []
+  const harness = await createHarness({
+    config: { translationEngine: ['google', 'llm'] },
+    services: {
+      translator: stubTranslator(async (spec) => {
+        providers.push(spec.provider)
+        throw new Error('google is down')
+      }),
+      ...stubLlm(streamCalls, '模型译文'),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.equal(initial.translationEngine, 'custom')
+  assert.deepEqual(initial.translationChain, ['google', 'llm'])
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const state = await translatedState(harness, 'both segments to be translated')
+  assert.deepEqual(
+    state.segments.map((segment) => segment.translation),
+    ['模型译文', '模型译文'],
+  )
+  // Only the first engine of the chain is ever asked.
+  assert.deepEqual(providers, ['google', 'google'])
+  assert.equal(streamCalls.length, 2)
+  assert.match(harness.pluginLogText(), /translator google failed: google is down/)
+})
+
+test('POST /translation-engine switches the chain and rejects anything else', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ services: { translator: stubTranslator(async () => '你好') } })
+  t.after(() => harness.dispose())
+
+  const initial = await harness.state()
+  assert.equal(initial.translationEngine, 'auto')
+  assert.deepEqual(initial.translationChain, ['llm', 'bing', 'google'])
+  assert.deepEqual(initial.draftTranslationChain, ['bing'])
+
+  const unknown = await harness.request('POST', '/translation-engine', { engine: 'deepl' })
+  assert.equal(unknown.status, 400)
+  assert.equal(unknown.body.error, '不支持的翻译引擎')
+  // A custom chain stays a config-only choice.
+  const custom = await harness.request('POST', '/translation-engine', { engine: ['bing'] })
+  assert.equal(custom.status, 400)
+  assert.equal((await harness.state()).translationEngine, 'auto')
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  await waitFor(async () => (await harness.state()).running, 'the engine to run')
+
+  // Switching while listening is allowed: the next line uses the new chain.
+  const switched = await harness.request('POST', '/translation-engine', { engine: 'llm-bing' })
+  assert.equal(switched.status, 200)
+  assert.equal(switched.body.translationEngine, 'llm-bing')
+  assert.deepEqual(switched.body.translationChain, ['llm', 'bing'])
+  assert.deepEqual(switched.body.draftTranslationChain, ['llm', 'bing'])
+  assert.equal((await harness.state()).translationEngine, 'llm-bing')
+})
+
+test('a stale translation engine config falls back to auto and says so', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({ config: { translationEngine: 'deepl' } })
+  t.after(() => harness.dispose())
+
+  const state = await harness.state()
+  assert.equal(state.translationEngine, 'auto')
+  assert.deepEqual(state.translationChain, ['llm', 'bing', 'google'])
+  assert.deepEqual(state.draftTranslationChain, ['bing'])
+  assert.match(harness.pluginLogText(), /unsupported translationEngine "deepl"; using auto/)
+})
+
+test('a line translated by one engine is not served to another', { skip: SKIP }, async (t) => {
+  const harness = await createHarness({
+    services: {
+      translator: stubTranslator(async (spec) => (spec.provider === 'bing' ? '必应译文' : '谷歌译文')),
+    },
+  })
+  t.after(() => harness.dispose())
+
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const first = await translatedState(harness, 'the bing run to finish')
+  assert.deepEqual(
+    first.segments.map((segment) => segment.translation),
+    ['必应译文', '必应译文'],
+  )
+
+  await harness.request('POST', '/stop')
+  await harness.request('POST', '/translation-engine', { engine: 'google' })
+  await harness.request('POST', '/start', { sourceLanguage: 'ja' })
+  const second = await translatedState(harness, 'the google run to finish')
+  assert.deepEqual(
+    second.segments.map((segment) => segment.translation),
+    ['谷歌译文', '谷歌译文'],
+  )
 })
 
 test('the macOS helpers are built and reachable', async (t) => {

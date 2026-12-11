@@ -26,6 +26,14 @@ window.__ModuleLoader__.load({
         'field.overlayHint': '字幕会浮在播放器上方，鼠标可以穿透。',
         'field.fontSize': '字号',
         'field.position': '位置',
+        'field.engine': '翻译引擎',
+        'engine.auto': '智能（草稿 Bing，终稿模型优先）',
+        'engine.bing': 'Bing',
+        'engine.google': 'Google',
+        'engine.llm': '会话模型',
+        'engine.llm-bing': '全部用模型，失败用 Bing',
+        'engine.bing-llm': 'Bing 优先，失败用模型',
+        'engine.custom': '自定义（配置）',
         'overlay.on': '开',
         'overlay.off': '关',
         'source.ja': '日语',
@@ -99,6 +107,14 @@ window.__ModuleLoader__.load({
         'field.overlayHint': 'Subtitles float above the player and let clicks pass through.',
         'field.fontSize': 'Font size',
         'field.position': 'Position',
+        'field.engine': 'Translation engine',
+        'engine.auto': 'Smart (Bing drafts, model finals)',
+        'engine.bing': 'Bing',
+        'engine.google': 'Google',
+        'engine.llm': 'Session model',
+        'engine.llm-bing': 'Model for every line, Bing as fallback',
+        'engine.bing-llm': 'Bing first, model as fallback',
+        'engine.custom': 'Custom (config)',
         'overlay.on': 'On',
         'overlay.off': 'Off',
         'source.ja': 'Japanese',
@@ -650,6 +666,10 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // The presets the panel offers, in menu order. A custom chain from the
+    // plugin config is shown as one extra entry and cannot be edited here.
+    const ENGINE_PRESETS = ['auto', 'bing', 'google', 'llm', 'llm-bing', 'bing-llm']
+
     function Page(props) {
       const t = props.t || fallbackT
       const [state, setState] = useState(null)
@@ -771,11 +791,27 @@ window.__ModuleLoader__.load({
         setState((current) => (current ? { ...current, sourceLanguage: value } : current))
       }, [])
 
+      // The engine applies to the next line, so it stays enabled while listening.
+      const onEngineChange = useCallback(
+        async (event) => {
+          const value = event.target.value
+          setLocalError(null)
+          setState((current) => (current ? { ...current, translationEngine: value } : current))
+          try {
+            await post('/translation-engine', { engine: value })
+          } catch (error) {
+            setLocalError(error.message)
+          }
+        },
+        [post],
+      )
+
       const phase = state?.phase || (connectionError ? 'error' : 'idle')
       const error = localError || state?.error || (!state && connectionError ? `无法连接到字幕服务（${connectionError}）` : null)
       const canStart = !busy && !state?.running && phase !== 'preparing'
       const isPreparing = phase === 'preparing'
       const isListening = state?.running || phase === 'listening'
+      const engineId = state?.translationEngine || 'auto'
 
       if (!state && connectionError) {
         return h(
@@ -841,6 +877,22 @@ window.__ModuleLoader__.load({
                 'select',
                 { className: 'rts-select', value: 'zh-CN', disabled: true },
                 h('option', { value: 'zh-CN' }, t('target.zh')),
+              ),
+            ),
+            h(
+              'label',
+              { className: 'rts-field' },
+              h('span', { className: 'rts-label' }, t('field.engine')),
+              h(
+                'select',
+                {
+                  className: 'rts-select',
+                  value: engineId,
+                  disabled: busy,
+                  onChange: onEngineChange,
+                },
+                ENGINE_PRESETS.map((id) => h('option', { key: id, value: id }, t(`engine.${id}`))),
+                engineId === 'custom' ? h('option', { value: 'custom' }, t('engine.custom')) : null,
               ),
             ),
             h('span', { className: 'rts-grow' }),

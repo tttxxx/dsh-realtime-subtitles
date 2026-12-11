@@ -67,6 +67,7 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `sourceLanguage` | `ja` | 视频语言：`ja` / `en`（手动选择，不做自动检测） |
+| `translationEngine` | `auto` | 翻译引擎：`auto`（草稿 Bing、终稿模型优先）/ `bing` / `google` / `llm` / `llm-bing` / `bing-llm`，或引擎 id 数组（自定义链，如 `["google", "llm"]`）；面板工具栏可随时切换 |
 | `overlay` | `true` | 是否显示桌面悬浮字幕 |
 | `fontSize` | `30` | 悬浮字幕字号（18–52） |
 | `position` | `bottom` | 悬浮字幕位置：`top` / `bottom` |
@@ -74,6 +75,22 @@ macOS 没有 WASAPI 回环，`soundcard` 的 loopback 设备也读不到系统�
 | `asrDevice` | `cpu` | 识别设备：`cpu`（int8）或 `cuda`（float16） |
 | `device` | 系统默认 | 音频采集设备名，透传给引擎的 `--device` |
 | `glossaryPath` | `$DSH_HOME/realtime-subtitles/glossary.txt` | 术语表文件路径，可在设置页编辑 |
+
+## 翻译引擎
+
+一行字幕按引擎链依次尝试，第一个返回文本的引擎胜出；全部失败时该行只显示原文。面板工具栏的「翻译引擎」可以随时切换（识别进行中也行，下一行生效），也可以用 `translationEngine` 固定下来。
+
+| 引擎 | 来源 | 特点 |
+| --- | --- | --- |
+| `bing` | Harness translator 的匿名接口 | 实测中位延迟约 0.3 秒；逐词直译，不认术语表 |
+| `google` | Harness translator 的匿名接口 | 与 Bing 同级，单次超时上限 4.5 秒 |
+| `llm` | 会话默认模型 | 按中文习惯意译，带术语表和前文；比匿名接口慢 |
+
+预设 `auto` 把两件事分开：草稿走 Bing 保住预览速度，终稿先走会话模型（失败再退到 Bing、Google），因为终稿才是留在屏幕上的那一行。`llm-bing`、`bing-llm` 是两档主备组合，草稿和终稿走同一条链。自定义链只能写在配置里，面板会显示为「自定义（配置）」。
+
+模型翻译终稿时会带上最近三行的原文和译文作为前文（只作参考，不翻译），用来保持人名、称呼和语气连贯；提示词要求意译、保留语气、专有名词用通行译名。
+
+三种引擎都会把识别出的文本发给对应的服务（微软、谷歌或模型提供方）；音频始终只在本机处理。
 
 ## 术语表（Glossary）
 
@@ -121,7 +138,7 @@ Hollow Knight=空洞骑士
 
 ## English
 
-A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay.
+A DeepSeek Harness plugin for live Chinese subtitles while playing Japanese or English videos locally: it captures system audio (WASAPI loopback on Windows, a CoreAudio process tap on macOS), transcribes with a local faster-whisper tiny/base pipeline, translates through the Harness translator service, and renders both an in-app panel and a click-through desktop overlay. The translation engine chain (Bing, Google, the session's default model, or a custom order set with `translationEngine`) can be switched from the panel at any time.
 
 Install:
 
